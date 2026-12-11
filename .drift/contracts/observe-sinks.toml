@@ -1,0 +1,129 @@
+drift = "0.3"
+id = "observe-sinks"
+intent = "Verify RingSink FIFO overwrite conservation, MemorySink FullPolicy semantics, WriterSink JSONL escaping/partial-write loops/atomic oversize rejection/short-write error, FanoutSink error policies, deterministic order-invariant metric exporters, and fail-closed lifecycle in observe.sinks."
+
+[use]
+profile = "observe-api@1"
+
+[scope]
+surface = "observe.sinks"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["sinks/**"]
+
+[cases.ring-sink-fifo-overwrite-and-conservation]
+at = ["unit"]
+writes = []
+when.operation = "sinks_ring_fifo"
+when.int_limit = 3
+when.int_input = 7
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+then.int_secondary = 4
+then.int_tertiary = 7
+then.text_output = "msg-4,msg-5,msg-6"
+
+[cases.memory-sink-reject-policy-atomic]
+at = ["unit"]
+writes = []
+when.operation = "sinks_memory_reject"
+when.int_limit = 2
+then.ok = false
+then.error_code = "40404"
+then.category = "limit_exceeded"
+then.int_output = 2
+
+[cases.memory-sink-drop-newest-preserves-oldest]
+at = ["unit"]
+writes = []
+when.operation = "sinks_memory_drop_newest"
+when.int_limit = 2
+when.int_input = 4
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+then.text_output = "msg-0,msg-1"
+
+[cases.writer-sink-jsonl-escaping-and-partial-write-invariance]
+at = ["unit"]
+writes = []
+when.operation = "sinks_writer_partial_escape"
+when.int_limit = 3
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "{\"ts\":\"2023-11-14T22:13:20Z\",\"level\":\"INFO\",\"target\":\"app\",\"msg\":\"a\\\"b\\\\c\\nd\",\"msg_redacted\":false,\"attrs\":[]}\n"
+
+[cases.writer-sink-line-too-long-atomic-zero-bytes]
+at = ["unit"]
+writes = []
+when.operation = "sinks_writer_too_long"
+when.int_limit = 64
+then.ok = false
+then.error_code = "40405"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.writer-sink-short-write-zero-progress-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sinks_writer_short_write"
+then.ok = false
+then.error_code = "40406"
+then.category = "unavailable"
+
+[cases.fanout-sink-best-effort-delivers-healthy-target]
+at = ["unit"]
+writes = []
+when.operation = "sinks_fanout_best_effort"
+then.ok = false
+then.error_code = "40409"
+then.category = "unavailable"
+then.int_output = 1
+
+[cases.fanout-sink-fail-fast-stops-before-second-target]
+at = ["unit"]
+writes = []
+when.operation = "sinks_fanout_fail_fast"
+then.ok = false
+then.error_code = "40404"
+then.category = "limit_exceeded"
+then.int_output = 0
+
+[cases.metrics-text-golden-and-order-invariant]
+at = ["unit"]
+writes = []
+when.operation = "sinks_metrics_golden_text"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "# HELP req_total Total requests\n# TYPE req_total counter\nreq_total{method=\"GET\"} 3\n"
+
+[cases.null-sink-counts-without-retaining]
+at = ["unit"]
+writes = []
+when.operation = "sinks_null_counts"
+when.int_input = 3
+then.ok = true
+then.error_code = ""
+then.int_output = 3
+
+[cases.sink-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "sinks_invalid_config"
+then.ok = false
+then.error_code = "40401"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:b4eba3634e0a"
+assurance_ref = "dr2a:b12b09fdc336"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

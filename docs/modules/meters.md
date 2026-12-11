@@ -1,0 +1,180 @@
+# Module `observe.meters`
+
+Import: `import observe.meters`
+Source: `meters/meters.v`
+Error codes: `40200..40299`
+Runtime dependencies: `observe`, `base.errors`, `math`, `sync`, `sync.stdatomic`, `time`.
+
+## Responsibility
+
+Bounded-cardinality metric instrumentation with zero global registry singleton:
+monotonic `u64` counters, finite `f64` gauges, explicit-bucket histograms with
+exact bin conservation, label validation/canonicalization/redaction, strict
+per-metric and global series limits (`.reject` or `.overflow_bucket`),
+registry-bound handles, and deterministically sorted `MeterSnapshot`s.
+
+## Error Codes
+
+| Constant | Code | `base.errors.Code` | Trigger |
+|---|---|---|---|
+| `err_invalid_config` | `40201` | `.invalid_input` | Invalid bounds, `.unset` overflow policy, `.overflow_bucket` with `max_series_per_metric < 2` or `max_total_series < max_metrics`, invalid `redactor`, or `replacement.len > max_label_value_bytes` |
+| `err_uninitialized` | `40202` | `.invalid_input` | Operation on zero-value or destroyed `MeterRegistry` |
+| `err_closed` | `40203` | `.closed` | Registration or observation after `close()` |
+| `err_invalid_name` | `40204` | `.invalid_input` | Empty, `>128`-byte, or non-Prometheus-0.0.4 (`[a-zA-Z_:][a-zA-Z0-9_:]*`) metric name, unit `>32` bytes, description `>256` bytes, or invalid UTF-8 / control bytes |
+| `err_duplicate_metric` | `40205` | `.conflict` | Metric name collides with an existing metric or generated histogram suffix (`_bucket`, `_sum`, `_count`) |
+| `err_invalid_handle` | `40206` | `.invalid_input` | Zero-value, out-of-range, or cross-registry handle |
+| `err_invalid_label` | `40207` | `.invalid_input` | Too many labels, invalid label key syntax, reserved `__*` label key, reserved `le` label key on a histogram, invalid UTF-8 / control bytes, or key/value exceeding byte cap (or `redactor.max_input_bytes`) |
+| `err_duplicate_label` | `40208` | `.conflict` | Duplicate label key within a single observation call |
+| `err_cardinality_exceeded` | `40209` | `.limit_exceeded` | Unseen series rejected at `max_series_per_metric` or `max_total_series` under `CardinalityOverflowPolicy.reject` |
+| `err_metric_limit_exceeded` | `40210` | `.limit_exceeded` | Registration exceeds `max_metrics` |
+| `err_invalid_buckets` | `40211` | `.invalid_input` | Empty, `> max_histogram_buckets`, non-finite, or non-strictly-ascending histogram bounds (`bounds[i] < bounds[i+1]`) |
+| `err_nan_or_inf` | `40212` | `.invalid_input` | `NaN`/`Inf` gauge or histogram observation, or finite sum/gauge addition overflowing to `+/-Inf` |
+| `err_overflow` | `40213` | `.limit_exceeded` | Counter `u64` addition overflow or histogram count `max_u64` overflow |
+
+## Public API
+
+### Enums & Configuration
+```v
+pub enum CardinalityOverflowPolicy {
+	unset
+	reject
+	overflow_bucket
+}
+
+pub enum InstrumentKind {
+	unset
+	counter
+	gauge
+	histogram
+}
+
+pub struct Label {
+pub:
+	key   string
+	value string
+}
+
+pub struct RegistryConfig {
+pub:
+	max_metrics           int
+	max_series_per_metric int
+	max_total_series      int
+	max_labels_per_series int
+	max_label_key_bytes   int
+	max_label_value_bytes int
+	max_histogram_buckets int
+	overflow_policy       CardinalityOverflowPolicy
+	redactor              observe.RedactorRef
+}
+
+pub struct RegistryStats {
+pub:
+	metric_count           int
+	total_series           int
+	cardinality_rejections u64
+	overflow_bucket_hits   u64
+	total_observations     u64
+}
+```
+
+### Registry-Bound Handles (value structs, private fields)
+Each handle stores `(state_addr u64, birth_ns u64, metric_idx int, valid bool)`
+bound to the owning `MeterRegistryState`'s heap address and monotonic birth
+tick (zero global counter required). Simultaneously live cross-registry handles
+are guaranteed rejected with `err_invalid_handle`; birth tick additionally
+defends against sequential heap-address reuse after `destroy()`.
+- `CounterHandle`: `(h CounterHandle) is_valid() bool`
+- `GaugeHandle`: `(h GaugeHandle) is_valid() bool`
+- `HistogramHandle`: `(h HistogramHandle) is_valid() bool`
+
+### Snapshot Types (owned, deterministically sorted)
+```v
+pub struct LabelEntry {
+pub:
+	key   string
+	value string
+}
+
+pub struct SeriesSnapshot {
+pub:
+	labels          []LabelEntry
+	overflow_bucket bool
+	counter_val     u64
+	gauge_val       f64
+	hist_count      u64
+	hist_sum        f64
+	hist_min        f64
+	hist_max        f64
+	hist_buckets    []u64 // len == bounds.len + 1 (non-cumulative bins; last bin is +Inf)
+}
+
+pub struct MetricSnapshot {
+pub:
+	name        string
+	unit        string
+	description string
+	kind        InstrumentKind
+	bounds      []f64
+	series      []SeriesSnapshot
+}
+
+pub struct MeterSnapshot {
+pub:
+	metrics []MetricSnapshot
+}
+```
+- `(mut s MeterSnapshot) destroy()` (idempotent under `-gc none`)
+
+### `MeterRegistry` (ref-counted shared handle; thread-safe `&MeterRegistry` ops)
+- `new_registry(cfg RegistryConfig) !MeterRegistry`
+- `(r &MeterRegistry) clone_handle() !MeterRegistry`
+- `(r &MeterRegistry) register_counter(name string, unit string, description string) !CounterHandle`
+- `(r &MeterRegistry) register_gauge(name string, unit string, description string) !GaugeHandle`
+- `(r &MeterRegistry) register_histogram(name string, unit string, description string, bounds []f64) !HistogramHandle`
+- `(r &MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label) !`
+- `(r &MeterRegistry) counter_inc(h CounterHandle, labels []Label) !`
+- `(r &MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) !`
+- `(r &MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) !`
+- `(r &MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels []Label) !`
+- `(r &MeterRegistry) snapshot() !MeterSnapshot` (readable even after `close()`, fails only if uninitialized/destroyed)
+- `(r &MeterRegistry) stats() RegistryStats`
+- `(r &MeterRegistry) is_closed() bool`
+- `(mut r MeterRegistry) close()`
+- `(mut r MeterRegistry) destroy()`
+
+## Key Invariants
+
+1. **Unbreakable cardinality caps & lazy overflow materialization:** In **both**
+   `.reject` and `.overflow_bucket`, `series_count(metric) <=
+   max_series_per_metric` AND `total_series <= max_total_series` hold after
+   every operation, and `stats.total_series == sum(m.series.len)` identically.
+   Registration creates 0 visible series. Under `.overflow_bucket`, normal
+   per-metric series are capped at `max_series_per_metric - 1` and global
+   normal series at `max_total_series - max_metrics` (note: if
+   `max_total_series == max_metrics`, normal global capacity is 0 and every
+   unseen series folds directly to overflow). Existing normal series are looked
+   up by exact sorted `(key, value)` tuple equality BEFORE admission checks;
+   `delta == 0` counts as an observation. Under `.overflow_bucket`, gauges use
+   last-writer-wins (`gauge_set`) / shared accumulator (`gauge_add`) on the
+   overflow bucket, while counters and histograms conserve total sums/counts.
+2. **Reserved `__*` / `le` protection & unified label redaction:** Caller label
+   keys starting with `__` are rejected (`err_invalid_label`), and histogram
+   observations also reject label key `le` (`err_invalid_label`). Any label
+   whose key matches `redactor.is_sensitive_key(key)` OR whose value matches
+   `redactor.is_sensitive_text(value)` has its value replaced with
+   `redactor.replacement()` BEFORE canonicalization — collapsing secret values
+   into a single bucket and preventing leakage.
+3. **Label-order invariance & deterministic snapshots:** Labels are sorted
+   lexicographically by `key` before lookup; duplicate keys fail closed with
+   `err_duplicate_label`. `snapshot()` returns metrics sorted by `name` and
+   series sorted lexicographically by canonical label tuple.
+4. **Exact numeric transactions & error atomicity:**
+   - Unseen `gauge_add(d)` evaluates `0.0 + d`; non-finite operands OR results
+     (`+/-Inf`, `NaN`) return `err_nan_or_inf` (`40212`) atomically before
+     creating or mutating any series.
+   - Histogram `bounds` allow negative finite values with strict ordering
+     `bounds[i] < bounds[i+1]` (`[-0.0, +0.0]` rejected); observations land in
+     the first bin `i` with `value <= bounds[i]` (else bin `bounds.len`);
+     `hist_min` and `hist_max` initialize from the first accepted sample;
+     `hist_count == max_u64` (`40213`) and `hist_sum + value` overflow to
+     `+/-Inf` (`40212`) are checked before mutating any bin or series.

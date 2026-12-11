@@ -1,0 +1,124 @@
+drift = "0.3"
+id = "observe-traces"
+intent = "Verify deterministic sampling (always_on, always_off, trace_id_ratio, parent_based), parent-child W3C trace propagation, monotonic duration immunity to wall-clock jumps, full span redaction, base.context cancellation, single emission, and fail-closed lifecycle in observe.traces."
+
+[use]
+profile = "observe-api@1"
+
+[scope]
+surface = "observe.traces"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["traces/**"]
+
+[cases.sampler-always-on-and-always-off-decisions]
+at = ["unit"]
+writes = []
+when.operation = "traces_always_on_off"
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 0
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.sampler-trace-id-ratio-golden]
+at = ["unit"]
+writes = []
+when.operation = "traces_ratio_golden"
+when.text_arg = "4bf92f3577b34da6a3ce929d0e0e4736"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "sample"
+
+[cases.sampler-trace-id-ratio-invalid-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traces_ratio_invalid"
+then.ok = false
+then.error_code = "40301"
+then.category = "invalid_input"
+
+[cases.sampler-parent-based-honors-parent-sampled-flag]
+at = ["unit"]
+writes = []
+when.operation = "traces_parent_based"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+
+[cases.parent-child-propagation-preserves-trace-id]
+at = ["unit"]
+writes = []
+when.operation = "traces_parent_child"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.span-monotonic-duration-immune-to-wall-clock-jump]
+at = ["unit"]
+writes = []
+when.operation = "traces_monotonic_duration"
+when.int_input = 250
+then.ok = true
+then.error_code = ""
+then.int_output = 250000000
+
+[cases.span-redacts-name-attrs-events-and-status-description]
+at = ["unit"]
+writes = []
+when.operation = "traces_redaction"
+when.text_arg = "supersecret-span-val"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.text_output = "[REDACTED]"
+
+[cases.span-start-ctx-canceled-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traces_ctx_cancel"
+then.ok = false
+then.error_code = "40308"
+then.category = "canceled"
+
+[cases.span-end-ctx-canceled-marks-error]
+at = ["unit"]
+writes = []
+when.operation = "traces_end_ctx_marks_error"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "canceled"
+
+[cases.span-double-end-rejected-and-single-emission]
+at = ["unit"]
+writes = []
+when.operation = "traces_double_end"
+then.ok = false
+then.error_code = "40310"
+then.category = "conflict"
+then.int_output = 1
+
+[cases.span-abandoned-destroy-never-emits]
+at = ["unit"]
+writes = []
+when.operation = "traces_abandoned"
+then.ok = true
+then.error_code = ""
+then.int_output = 0
+then.int_secondary = 1
+
+[approval]
+behavior_ref = "dr2b:85fa76962707"
+assurance_ref = "dr2a:ef35fbcb3697"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

@@ -1,0 +1,132 @@
+drift = "0.3"
+id = "observe-core"
+intent = "Verify W3C Trace Context Level 1 traceparent parsing/formatting, all-kind policy-driven secret redaction (keys, value substrings, free-text key=value, UTF-8 safe truncation), deterministic seeded IdGenerator, and fail-closed zero-value/NaN semantics in root module observe."
+
+[use]
+profile = "observe-api@1"
+
+[scope]
+surface = "observe"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["observe.v", "observe_test.v", "observe_laws_test.v"]
+
+[cases.traceparent-v00-canonical-roundtrip]
+at = ["unit"]
+writes = []
+when.operation = "traceparent_roundtrip"
+when.text_arg = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+[cases.traceparent-uppercase-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traceparent_parse"
+when.text_arg = "00-4BF92F3577B34DA6A3CE929D0E0E4736-00f067aa0ba902b7-01"
+then.ok = false
+then.error_code = "40005"
+then.category = "invalid_input"
+
+[cases.traceparent-allzero-span-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traceparent_parse"
+when.text_arg = "00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01"
+then.ok = false
+then.error_code = "40005"
+then.category = "invalid_input"
+
+[cases.traceparent-unsupported-version-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traceparent_parse"
+when.text_arg = "01-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+then.ok = false
+then.error_code = "40006"
+then.category = "unsupported"
+
+[cases.traceparent-ff-version-rejected]
+at = ["unit"]
+writes = []
+when.operation = "traceparent_parse"
+when.text_arg = "ff-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+then.ok = false
+then.error_code = "40005"
+then.category = "invalid_input"
+
+[cases.redactor-sensitive-key-and-forged-redacted-scrubbed]
+at = ["unit"]
+writes = []
+when.operation = "redactor_all_kinds"
+when.text_arg = "API_SECRET_PIN"
+when.int_input = 987654
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+then.int_output = 0
+then.text_output = "[REDACTED]"
+
+[cases.redactor-value-substring-checked-before-truncation]
+at = ["unit"]
+writes = []
+when.operation = "redactor_value_before_trunc"
+when.text_arg = "prefix-padding-Bearer supersecret999"
+when.int_limit = 16
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "[REDACTED]"
+
+[cases.redactor-free-text-key-equals-secret-redacted]
+at = ["unit"]
+writes = []
+when.operation = "redactor_text_kv"
+when.text_arg = "login failed password=hunter2"
+when.text_extra = "token expired normally"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.text_output = "[REDACTED]"
+
+[cases.redactor-utf8-safe-truncation]
+at = ["unit"]
+writes = []
+when.operation = "redactor_utf8_trunc"
+when.int_limit = 9
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.int_output = 6
+
+[cases.id-generator-seeded-deterministic]
+at = ["unit"]
+writes = []
+when.operation = "id_gen_determinism"
+when.int_input = 42
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.id-generator-zero-seed-rejected]
+at = ["unit"]
+writes = []
+when.operation = "id_gen_zero_seed"
+then.ok = false
+then.error_code = "40001"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:8d4574f91a1f"
+assurance_ref = "dr2a:4055138c621d"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

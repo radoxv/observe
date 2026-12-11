@@ -1,0 +1,126 @@
+drift = "0.3"
+id = "observe-logs"
+intent = "Verify explicit-level filtering, fail-closed redaction before sink dispatch, bound child logger attributes, trace correlation, overflow policies, deterministic ManualClock timestamps, and closed/uninitialized rejection in observe.logs."
+
+[use]
+profile = "observe-api@1"
+
+[scope]
+surface = "observe.logs"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["logs/**"]
+
+[cases.logger-level-filtering-skips-below-min-level]
+at = ["unit"]
+writes = []
+when.operation = "logs_level_filter"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 2
+
+[cases.logger-redacts-secret-message-and-attrs-before-sink]
+at = ["unit"]
+writes = []
+when.operation = "logs_redaction"
+when.text_arg = "auth header Authorization: Bearer topsecret42"
+when.text_extra = "raw-token-999"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.int_output = 2
+then.text_output = "[REDACTED]"
+
+[cases.logger-trace-correlation-attaches-valid-trace-context]
+at = ["unit"]
+writes = []
+when.operation = "logs_trace_correlate"
+when.text_arg = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.text_output = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+
+[cases.logger-invalid-trace-context-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "logs_invalid_trace"
+then.ok = false
+then.error_code = "40107"
+then.category = "invalid_input"
+then.int_output = 0
+
+[cases.logger-attr-overflow-reject-atomic]
+at = ["unit"]
+writes = []
+when.operation = "logs_overflow_reject"
+when.int_limit = 2
+then.ok = false
+then.error_code = "40106"
+then.category = "limit_exceeded"
+then.int_output = 0
+then.int_secondary = 1
+
+[cases.logger-attr-overflow-truncate-caps-emitted-attrs]
+at = ["unit"]
+writes = []
+when.operation = "logs_overflow_truncate"
+when.int_limit = 2
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.logger-with-attrs-child-inherits-without-mutating-parent]
+at = ["unit"]
+writes = []
+when.operation = "logs_with_attrs"
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.bool_output = true
+
+[cases.logger-manual-clock-deterministic-timestamps]
+at = ["unit"]
+writes = []
+when.operation = "logs_manual_clock"
+when.int_input = 5000
+then.ok = true
+then.error_code = ""
+then.int_output = 5000
+
+[cases.logger-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "logs_invalid_config"
+then.ok = false
+then.error_code = "40101"
+then.category = "invalid_input"
+
+[cases.logger-closed-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "logs_closed"
+then.ok = false
+then.error_code = "40103"
+then.category = "closed"
+
+[cases.logger-zero-value-uninitialized-rejected]
+at = ["unit"]
+writes = []
+when.operation = "logs_zero_uninitialized"
+then.ok = false
+then.error_code = "40102"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:2aeed52ab2aa"
+assurance_ref = "dr2a:a734c0a8f9de"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z

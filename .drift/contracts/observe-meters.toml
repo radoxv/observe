@@ -1,0 +1,130 @@
+drift = "0.3"
+id = "observe-meters"
+intent = "Verify monotonic counters, finite gauges, histogram bin conservation, strict cardinality limits (.reject and .overflow_bucket), label canonicalization/redaction, reserved __* rejection, and cross-registry handle safety in observe.meters."
+
+[use]
+profile = "observe-api@1"
+
+[scope]
+surface = "observe.meters"
+writes = []
+reads = []
+indirect = "none"
+
+[bind]
+code = ["meters/**"]
+
+[cases.counter-monotonic-add-and-label-order-invariance]
+at = ["unit"]
+writes = []
+when.operation = "meters_counter_label_order"
+when.int_input = 3
+when.int_arg = 7
+then.ok = true
+then.error_code = ""
+then.int_output = 10
+then.int_secondary = 1
+
+[cases.counter-u64-overflow-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "meters_counter_overflow"
+then.ok = false
+then.error_code = "40213"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.gauge-set-add-and-nan-inf-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "meters_gauge_nan_inf"
+when.int_input = 42
+then.ok = false
+then.error_code = "40212"
+then.category = "invalid_input"
+then.int_output = 42
+
+[cases.histogram-bin-conservation-and-min-max]
+at = ["unit"]
+writes = []
+when.operation = "meters_histogram_bins"
+when.samples = [5, 10, 25, 100]
+then.ok = true
+then.error_code = ""
+then.int_output = 4
+then.int_secondary = 5
+then.int_tertiary = 100
+then.items = [2, 1, 1, 0]
+
+[cases.cardinality-reject-policy-enforces-strict-cap-atomically]
+at = ["unit"]
+writes = []
+when.operation = "meters_cardinality_reject"
+when.int_limit = 2
+then.ok = false
+then.error_code = "40209"
+then.category = "limit_exceeded"
+then.int_output = 2
+then.int_secondary = 1
+
+[cases.cardinality-overflow-bucket-caps-series-and-conserves-sum]
+at = ["unit"]
+writes = []
+when.operation = "meters_cardinality_overflow_bucket"
+when.int_limit = 2
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 5
+then.int_tertiary = 4
+
+[cases.reserved-double-underscore-label-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_reserved_label"
+then.ok = false
+then.error_code = "40207"
+then.category = "invalid_input"
+
+[cases.duplicate-label-key-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_duplicate_label"
+then.ok = false
+then.error_code = "40208"
+then.category = "conflict"
+
+[cases.sensitive-label-key-redacted-and-cardinality-collapsed]
+at = ["unit"]
+writes = []
+when.operation = "meters_sensitive_label_collapse"
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 1
+then.int_secondary = 5
+then.bool_output = true
+then.text_output = "[REDACTED]"
+
+[cases.cross-registry-handle-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_cross_registry_handle"
+then.ok = false
+then.error_code = "40206"
+then.category = "invalid_input"
+
+[cases.registry-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_invalid_config"
+then.ok = false
+then.error_code = "40201"
+then.category = "invalid_input"
+
+[approval]
+behavior_ref = "dr2b:754c71b06396"
+assurance_ref = "dr2a:c846e5160339"
+by = "Lukasz Radkiewicz"
+at = 2026-12-11T15:35:09Z
