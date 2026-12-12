@@ -92,12 +92,7 @@ ext-probe: vmod-shim
 lint:
 	@test -n '$(VLINT)' || { echo 'vlint not found in PATH' >&2; exit 2; }
 	'$(VLINT)' check-config --config vlint.toml .
-	@rc=0; out=$$('$(VLINT)' --config vlint.toml --format json --check-suppressions . 2>&1) || rc=$$?; \
-	python3 -c 'import json,sys; raw=sys.argv[1]; rc=int(sys.argv[2]); \
-		data=json.loads(raw); \
-		findings=data.get("findings") or data.get("diagnostics") or []; \
-		sys.stderr.write(json.dumps(data, indent=2) + "\n") if (rc != 0 or findings) else None; \
-		sys.exit(1 if (rc != 0 or findings) else 0)' "$$out" "$$rc"
+	'$(VLINT)' --config vlint.toml --fail-on-warn --check-suppressions .
 
 check-imports:
 	python3 tools/check_imports.py
