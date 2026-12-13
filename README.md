@@ -1,43 +1,20 @@
 # observe
 
-[![CI](https://github.com/radoxv/observe/actions/workflows/ci.yml/badge.svg)](https://github.com/radoxv/observe/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
-![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5d87bf.svg)
-[![5 modules](https://img.shields.io/badge/modules-5-2ea44f.svg)](#modules)
-[![GitHub Sponsors](https://img.shields.io/badge/Sponsor-rad--ox-ea4aaa?logo=githubsponsors)](https://github.com/sponsors/rad-ox)
+[![CI](https://img.shields.io/github/actions/workflow/status/radoxv/observe/ci.yml?branch=main&label=CI&style=flat-square)](https://github.com/radoxv/observe/actions/workflows/ci.yml)
+![V 0.5.3](https://img.shields.io/badge/V-0.5.3-5D87BF?style=flat-square)
+[![License: MIT](https://img.shields.io/badge/license-MIT-455A64?style=flat-square)](LICENSE)
+[![Sponsor](https://img.shields.io/badge/sponsor-rad--ox-EA4AAA?style=flat-square&logo=githubsponsors)](https://github.com/sponsors/rad-ox)
 
-Explicit-lifetime observability library for **V** with **zero mandatory global
-singletons**: structured attributes and policy-driven secret redaction, W3C
-Trace Context Level 1 (`traceparent`), bounded structured logging,
-bounded-cardinality metrics (counters, gauges, histograms), deterministic
-tracing and sampling, and neutral bounded sinks/exporters (JSON Lines and
-canonical text exposition).
+Structured logging, bounded-cardinality metrics, W3C tracing, secret redaction,
+and neutral sinks for V, without global singletons.
 
-- **No mandatory global state:** every `Redactor`, `IdGenerator`, `Logger`,
-  `MeterRegistry`, `Tracer`, and sink is explicitly constructed, injected,
-  and destroyed by its caller.
-- **Fail-closed secret redaction:** reuses `base.errors.RedactionPolicy`
-  across logs, spans, events, and metric labels — scrubbing sensitive keys
-  across **all** attribute types (strings, integers, floats, booleans) plus
-  explicit sensitive value/message patterns before any record reaches a sink.
-- **Strict cardinality bounds:** `MeterRegistry` enforces explicit per-metric
-  and global series ceilings, label count/byte caps, and explicit
-  `CardinalityOverflowPolicy` (`.reject` atomically or `.overflow_bucket`
-  folding into reserved `__overflow__="true"` without exceeding bounds).
-- **Controlled hot-path cost:** filtered log levels exit before sanitization,
-  unsampled spans skip attribute/event allocation while preserving W3C trace
-  propagation, `RingSink` performs O(1) slot replacement (bounded overwrite-oldest
-  under mutex without returning full errors), and `WriterSink` reuses a bounded
-  scratch buffer.
-- **Dual memory mode (GC default & `-gc none`):** designed and gated for **0
-  leaks** under GCC ASan/LSan/UBSan (`make lsan`) and **0 data races** under
-  ThreadSanitizer (`make tsan`).
-- **Acyclic Phase-05 DAG:** [`radoxv/base`](https://github.com/radoxv/base)
-  (`v0.2.2`) is the **only** external runtime dependency.
+- **Caller-owned instances:** every `Redactor`, `IdGenerator`, `Logger`, `MeterRegistry`, `Tracer`, and sink is created, injected, and destroyed explicitly.
+- **Redaction and cardinality caps:** scrubs sensitive keys across all attribute types before emission, and enforces per-metric and global series ceilings (`.reject` or `.overflow_bucket`).
+- **Single dependency:** depends only on [`radoxv/base`](https://github.com/radoxv/base); builds with default GC or `-gc none` (Linux CI runs ASan/LSan/UBSan and TSan).
 
 ## Installation
 
-Add `observe` and its sole dependency `base` (`v0.2.2` pinned in CI) to your `v.mod`:
+Add `observe` and `base` to your `v.mod` (exact tested refs live in [`.github/workflows/ci.yml`](.github/workflows/ci.yml)):
 
 ```v
 Module {
@@ -50,7 +27,7 @@ Module {
 }
 ```
 
-Or install directly into `VMODULES`:
+Or install into `VMODULES`:
 
 ```sh
 v install https://github.com/radoxv/base
@@ -59,9 +36,8 @@ v install https://github.com/radoxv/observe
 
 ## Quick Start
 
-Construct explicit redaction, deterministic clock, bounded ring sink,
-structured logger, cardinality-bounded meter registry, and W3C tracer without
-any global singleton, and release every resource cleanly under `-gc none`.
+Wire up a redactor, bounded ring sink, and structured logger with no global
+state:
 
 ```v
 module main
@@ -70,8 +46,6 @@ import base.clock as bclock
 import base.errors
 import observe
 import observe.logs
-import observe.meters
-import observe.traces
 import observe.sinks
 
 fn run() ! {
@@ -82,13 +56,9 @@ fn run() ! {
 	}
 	clk := observe.manual_clock_ref(mc)!
 
-	mut keys := ['password', 'token', 'secret']
-	defer {
-		unsafe { keys.free() }
-	}
 	mut red := observe.new_redactor(observe.RedactionConfig{
 		policy:          errors.RedactionPolicy{
-			sensitive_keys: keys
+			sensitive_keys: ['password', 'token', 'secret']
 			replacement:    '[REDACTED]'
 		}
 		max_key_bytes:   64
@@ -99,15 +69,6 @@ fn run() ! {
 	defer {
 		red.destroy()
 	}
-	red_ref := red.ref()!
-
-	// Constant seed 42 is for deterministic examples/tests only; supply unique
-	// per-process entropy in production.
-	mut gen := observe.new_id_generator(42)!
-	defer {
-		gen.destroy()
-	}
-	gen_ref := gen.ref()!
 
 	mut ring := sinks.new_ring_sink(sinks.RingSinkConfig{
 		log_capacity:  16
@@ -117,37 +78,13 @@ fn run() ! {
 		ring.destroy()
 	}
 
-	mut tr := traces.new_tracer(traces.TracerConfig{
-		scope_name:          'api'
-		sampler:             traces.SamplerConfig{
-			kind: .always_on
-		}
-		max_attrs_per_span:  8
-		max_events_per_span: 8
-		max_attrs_per_event: 4
-		max_name_bytes:      64
-		overflow:            .reject
-		redactor:            red_ref
-		clock:               clk
-		id_gen:              gen_ref
-		sink:                ring.span_sink_ref()!
-	})!
-	defer {
-		tr.destroy()
-	}
-
-	mut sp := tr.start_span('handle_request', .server)!
-	defer {
-		sp.destroy()
-	}
-
 	mut logger := logs.new_logger(logs.LoggerConfig{
 		target:            'http'
 		min_level:         .info
 		max_attrs:         8
 		max_message_bytes: 256
 		overflow:          .reject
-		redactor:          red_ref
+		redactor:          red.ref()!
 		clock:             clk
 		sink:              ring.log_sink_ref()!
 	})!
@@ -155,45 +92,11 @@ fn run() ! {
 		logger.destroy()
 	}
 
-	mut log_attrs := [
+	logger.emit(.info, 'request accepted', [
 		observe.attr_str('route', '/orders'),
 		observe.attr_str('api_token', 'raw-secret-value'),
-	]
-	defer {
-		unsafe { log_attrs.free() }
-	}
-	logger.emit_with_trace(.info, sp.context(), 'request accepted', log_attrs)!
-
-	mut reg := meters.new_registry(meters.RegistryConfig{
-		max_metrics:           8
-		max_series_per_metric: 8
-		max_total_series:      16
-		max_labels_per_series: 4
-		max_label_key_bytes:   32
-		max_label_value_bytes: 64
-		max_histogram_buckets: 16
-		overflow_policy:       .reject
-		redactor:              red_ref
-	})!
-	defer {
-		reg.destroy()
-	}
-
-	req_total := reg.register_counter('http_requests_total', '1', 'Total HTTP requests')!
-	mut labels := [meters.Label{
-		key:   'route'
-		value: '/orders'
-	}]
-	defer {
-		unsafe { labels.free() }
-	}
-	reg.counter_inc(req_total, labels)!
-
-	sp.set_status(.ok, '')!
-	sp.end()!
-
+	])!
 	assert ring.log_len() == 1
-	assert ring.span_len() == 1
 }
 
 fn main() {
@@ -205,75 +108,69 @@ fn main() {
 }
 ```
 
-See the [runnable example](examples/basic/main.v) for a full tour covering
-redaction, W3C `traceparent` round-trip, structured logging, bounded-cardinality
-metrics, deterministic tracing and sampling, and JSONL/text exporters.
+See [`examples/basic/main.v`](examples/basic/main.v) for W3C `traceparent`
+tracing, cardinality-bounded meters, and JSONL/Prometheus text export
+(verified leak-free under `-gc none` with `make lsan`).
 
 ## Modules
 
-Root module `observe.v` (`import observe`) exposes `observe.version` alongside
-four submodules (`logs`, `meters`, `traces`, `sinks` — named to avoid shadowing
-V's `vlib/log`, `vlib/metrics`, and `vlib/trace` top-level modules):
+Submodules are named `logs`, `meters`, `traces`, and `sinks` to avoid colliding
+with `vlib/log`, `vlib/metrics`, and `vlib/trace`.
 
-| Module | Import | Use it for |
-|---|---|---|
-| [Observe (Root)](docs/modules/observe.md) | `import observe` | `ClockRef` (wall + monotonic), W3C `TraceId`/`SpanId`/`TraceFlags`/`TraceContext` (`traceparent` parse/format), seeded `IdGenerator`/`IdGeneratorRef`, typed `Attr`/`AttrView`, policy-driven `Redactor`/`RedactorRef` (`base.errors.RedactionPolicy`) |
-| [Logs](docs/modules/logs.md) | `import observe.logs` | Explicit `Level`, zero-boxing `LogSinkRef`, `LogRecord`/`LogRecordView`, thread-safe `Logger` with level filtering, fail-closed redaction, bound attributes (`with_attrs`), and trace correlation |
-| [Meters](docs/modules/meters.md) | `import observe.meters` | Cardinality-bounded `MeterRegistry`, registry-bound handles (`CounterHandle`, `GaugeHandle`, `HistogramHandle`), label redaction/canonicalization, `.reject` / `.overflow_bucket` policies, deterministic sorted `MeterSnapshot` |
-| [Traces](docs/modules/traces.md) | `import observe.traces` | Deterministic `SamplerConfig` (`.always_on`, `.always_off`, `.trace_id_ratio`, `.parent_based`), `SpanSinkRef`, `Tracer` with `base.context.Context` propagation, `Span` attributes/events/status, monotonic duration |
-| [Sinks](docs/modules/sinks.md) | `import observe.sinks` | Zero-network bounded sinks (`NullSink`, `MemorySink`, `RingSink`, `WriterSink`, immutable `LogFanoutSink`/`SpanFanoutSink`), `BufferWriter`/`ByteWriterRef`, and deterministic JSONL + Prometheus 0.0.4 text formatters |
+| Module | Import | Summary |
+| :--- | :--- | :--- |
+| [Observe](docs/modules/observe.md) | `import observe` | `ClockRef`, W3C `TraceId`/`SpanId`/`TraceContext` (`traceparent`), `IdGenerator`, typed `Attr`, policy `Redactor` |
+| [Logs](docs/modules/logs.md) | `import observe.logs` | `Level`, `LogSinkRef`, `LogRecord`, thread-safe `Logger` with level filtering, redaction, and trace correlation |
+| [Meters](docs/modules/meters.md) | `import observe.meters` | Cardinality-bounded `MeterRegistry`, counter/gauge/histogram handles, `.reject`/`.overflow_bucket`, `MeterSnapshot` |
+| [Traces](docs/modules/traces.md) | `import observe.traces` | Deterministic `SamplerConfig`, `SpanSinkRef`, `Tracer` with `base.context` propagation, `Span` attributes and events |
+| [Sinks](docs/modules/sinks.md) | `import observe.sinks` | Zero-network sinks (`NullSink`, `MemorySink`, `RingSink`, `WriterSink`, fanout), JSONL and Prometheus 0.0.4 formatters |
 
-Network transport / OTLP wire adapters belong in higher-layer repositories
-(`radoxv/wire`, `radoxv/flow`) so `observe` stays lightweight and importable
-across the entire ecosystem without cycles.
+Network transport and OTLP wire adapters belong in higher-level packages such
+as `radoxv/wire` and `radoxv/flow`.
 
 ## Documentation
 
-- [Architecture and acyclic DAG](docs/architecture.md) · [API design](docs/api-design.md)
-- [Ownership, lifetime (`-gc none`), concurrency, and error atomicity](docs/ownership-lifetime.md) · [Mathematical laws](docs/laws.md)
-- [DRIFT contracts](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md)
-- [Release checklist](docs/release.md)
+- [Architecture & Import DAG](docs/architecture.md) · [API Design](docs/api-design.md)
+- [Ownership, Lifetime & Concurrency](docs/ownership-lifetime.md) · [Mathematical Laws](docs/laws.md)
+- [Behaviour Contracts (DRIFT)](docs/contract.md) · [Testing](docs/testing.md) · [Governance](docs/governance.md) · [Evidence](docs/evidence.md) · [Release Checklist](docs/release.md)
 
 ## Verification & Development
 
-Tool baselines are pinned in machine-readable files: **V 0.5.3** (`.v-version`,
-`tools/v-commit`), `vlint` policy (`vlint.toml`), and DRIFT
-(`tools/drift/cli-version`, `tools/drift/revision`; 5 contracts / 55 cases).
-Install `radoxv/base` in `~/.vmodules/` or check it out as a sibling directory.
-Note: `make drift-gate` (included in `make check`) turns green only after the
-repository owner approves `.drift/config.toml` and `.drift/contracts/*.toml`.
+Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
+[`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
+cases, all owner-approved). Install `radoxv/base` in `~/.vmodules` or as a
+sibling checkout.
 
 ```sh
-export V_C_ERROR_BUG_REPORT_DISABLED=1
-make check   # full gate: imports, docs, ext-probe, fmt, vet, test, lsan, tsan, lint, drift, provenance
-make package # reproducible source archive and SHA256SUMS in .build/dist
+V_C_ERROR_BUG_REPORT_DISABLED=1 make check   # full local verification gate (includes lsan + tsan)
+make package                                  # reproducible source archive and SHA256SUMS in .build/dist
 ```
 
 <details>
 <summary>Individual verification targets</summary>
 
 ```sh
-make check-imports     # enforce acyclic DAG and strict radoxv/base + vlib allow-list
-make check-docs        # verify version parity, Markdown links, DRIFT counts, and Quick Start snippet
-make ext-probe         # verify external VMODULES consumer imports + execution (GC and -gc none + LSan)
-make fmt               # verify V formatting
-make vet               # reject any v vet diagnostic across all .v files (including *_test.v)
-make test              # run all unit/law suites + example (GC default)
-make lsan              # run all test suites + example under -gc none + ASan/LSan/UBSan (0 leaks)
-make tsan              # run all concurrent suites under -gc none + ThreadSanitizer (0 data races)
-make lint              # run vlint policy check (gc_none = true, v_version from .v-version)
+make check-imports     # enforce acyclic DAG and radoxv/base + vlib allow-list
+make check-docs        # version parity, Markdown links, DRIFT counts, Quick Start check
+make ext-probe         # external VMODULES consumer build (GC default and -gc none)
+make fmt               # check V formatting
+make vet               # reject v vet diagnostics across native production, test, and example files
+make test              # run native unit/law suites + example (GC default)
+make lsan              # run native suites + example under -gc none + ASan/LSan/UBSan
+make tsan              # run concurrent suites under -gc none + ThreadSanitizer
+make lint              # run vlint against vlint.toml
 make drift-check       # validate .drift/ config, profile, and 5 contracts
-make drift-gate        # execute tools/drift/tests/ bridge suite + contract mutants and run drift gate
+make drift-gate        # run bridge suite + contract mutants + drift gate
 make bridge-provenance # verify SHA-256 digests of vendored tools/drift/bridges/drift_v
 ```
 
 </details>
 
-[Organization CI](https://github.com/radoxv/.github) runs documentation checks,
-native Linux and Windows tests, and Linux sanitizer and lint checks under a
-single `ci-gate`. It resolves the latest compatible `vlint` release for
-`vlint.toml` and verifies the archive checksum. The local DRIFT gate is
-separate from ordinary CI.
+Shared CI in [`radoxv/.github`](https://github.com/radoxv/.github) runs docs
+checks, native Linux/Windows tests, Linux ASan/LSan/UBSan and TSan checks,
+`vlint`, and DRIFT schema validation. The mutation-backed DRIFT gate runs
+locally and on protected releases.
 
 ## Community & Support
 
@@ -283,4 +180,4 @@ separate from ordinary CI.
 
 ## License
 
-MIT License ([`LICENSE`](LICENSE)).
+MIT — see [`LICENSE`](LICENSE).
