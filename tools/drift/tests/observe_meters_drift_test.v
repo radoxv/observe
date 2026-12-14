@@ -346,6 +346,478 @@ fn run_meters_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'meters_hh_disabled_default' {
+			delta := u64(ctx.when_int(case_id, 'int_input')!)
+			mut reg := make_meters_registry(red_ref, 4, 8, 16, .reject)!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('hh_off', '1', 'default off')!
+			reg.counter_add(c, delta, []meters.Label{})!
+			mut hh := reg.heavy_hitters_snapshot()!
+			defer {
+				hh.destroy()
+			}
+			mut snap := reg.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			bool_out = hh.enabled
+			int_out = i64(hh.metrics.len)
+			int_sec = i64(snap.metrics[0].series[0].counter_val)
+		}
+		'meters_hh_invalid_config' {
+			mut all_40201 := true
+			if _ := (meters.HeavyHitterConfig{}).validate() {
+				all_40201 = false
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				if errors.code_of(err) != meters.err_invalid_config {
+					all_40201 = false
+				}
+				errors.destroy_error(err)
+			}
+			bad_cfgs := [
+				meters.RegistryConfig{
+					max_metrics:           4
+					max_series_per_metric: 4
+					max_total_series:      16
+					max_labels_per_series: 4
+					max_label_key_bytes:   32
+					max_label_value_bytes: 64
+					max_histogram_buckets: 8
+					overflow_policy:       .reject
+					redactor:              red_ref
+					enable_heavy_hitters:  true
+					heavy_hitters:         meters.HeavyHitterConfig{
+						scope:               .overflow_only
+						max_buckets:         4
+						max_key_bytes:       32
+						max_total_key_bytes: 128
+					}
+				},
+				meters.RegistryConfig{
+					max_metrics:           4
+					max_series_per_metric: 4
+					max_total_series:      16
+					max_labels_per_series: 4
+					max_label_key_bytes:   32
+					max_label_value_bytes: 64
+					max_histogram_buckets: 8
+					overflow_policy:       .overflow_bucket
+					redactor:              red_ref
+					enable_heavy_hitters:  true
+					heavy_hitters:         meters.HeavyHitterConfig{
+						scope:               .all_accepted
+						max_buckets:         4
+						max_key_bytes:       64
+						max_total_key_bytes: 32
+					}
+				},
+				meters.RegistryConfig{
+					max_metrics:           4
+					max_series_per_metric: 4
+					max_total_series:      16
+					max_labels_per_series: 4
+					max_label_key_bytes:   32
+					max_label_value_bytes: 64
+					max_histogram_buckets: 8
+					overflow_policy:       .reject
+					redactor:              red_ref
+					enable_heavy_hitters:  false
+					heavy_hitters:         meters.HeavyHitterConfig{
+						max_buckets: 4
+					}
+				},
+			]
+			defer {
+				unsafe { bad_cfgs.free() }
+			}
+			for bc in bad_cfgs {
+				if mut r := meters.new_registry(bc) {
+					r.destroy()
+					all_40201 = false
+				} else {
+					if errors.code_of(err) != meters.err_invalid_config {
+						all_40201 = false
+					}
+					errors.destroy_error(err)
+				}
+			}
+			bool_out = all_40201
+		}
+		'meters_hh_overflow_only_redacted' {
+			k := int(ctx.when_int(case_id, 'int_limit')!)
+			total_ov := int(ctx.when_int(case_id, 'int_input')!)
+			mut reg := meters.new_registry(meters.RegistryConfig{
+				max_metrics:           1
+				max_series_per_metric: 2
+				max_total_series:      2
+				max_labels_per_series: 4
+				max_label_key_bytes:   32
+				max_label_value_bytes: 64
+				max_histogram_buckets: 8
+				overflow_policy:       .overflow_bucket
+				redactor:              red_ref
+				enable_heavy_hitters:  true
+				heavy_hitters:         meters.HeavyHitterConfig{
+					scope:               .overflow_only
+					max_buckets:         k
+					max_key_bytes:       64
+					max_total_key_bytes: k * 64
+				}
+			})!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('hh_ov', '1', 'overflow heavy hitters')!
+			mut l_norm := [meters.Label{
+				key:   'k'
+				value: 'normal'
+			}]
+			mut l_hot := [meters.Label{
+				key:   'k'
+				value: 'hot'
+			}]
+			defer {
+				unsafe {
+					l_norm.free()
+					l_hot.free()
+				}
+			}
+			reg.counter_inc(c, l_norm)!
+			mut true_hot := u64(0)
+			mut true_sec := u64(0)
+			for i := 0; i < total_ov; i++ {
+				if i % 2 == 0 {
+					reg.counter_inc(c, l_hot)!
+					true_hot++
+				} else if i % 3 == 0 {
+					s := 'raw-secret-${i}'
+					mut l_sec := [meters.Label{
+						key:   'api_token'
+						value: s
+					}]
+					reg.counter_inc(c, l_sec)!
+					unsafe {
+						l_sec.free()
+						s.free()
+					}
+					true_sec++
+				} else {
+					v := 'tail_${i}'
+					mut l_tail := [meters.Label{
+						key:   'k'
+						value: v
+					}]
+					reg.counter_inc(c, l_tail)!
+					unsafe {
+						l_tail.free()
+						v.free()
+					}
+				}
+			}
+			mut snap := reg.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			int_out = i64(snap.metrics[0].series.len)
+			mut exact_sum := u64(0)
+			mut normal_val := u64(0)
+			mut ov_val := u64(0)
+			mut has_ov_bucket := false
+			for sr in snap.metrics[0].series {
+				exact_sum += sr.counter_val
+				if sr.overflow_bucket && sr.labels.len == 1 && sr.labels[0].key == '__overflow__'
+					&& sr.labels[0].value == 'true' {
+					has_ov_bucket = true
+					ov_val = sr.counter_val
+				} else if !sr.overflow_bucket && sr.labels.len == 1 && sr.labels[0].key == 'k'
+					&& sr.labels[0].value == 'normal' {
+					normal_val = sr.counter_val
+				}
+			}
+			mut hh := reg.heavy_hitters_snapshot()!
+			defer {
+				hh.destroy()
+			}
+			mh := hh.metrics[0]
+			n_u64 := u64(total_ov)
+			thresh := n_u64 / u64(k)
+			mut sum_est := u64(0)
+			mut found_hot := false
+			mut found_sec := false
+			mut no_leak := true
+			mut bounds_ok := hh.enabled && hh.scope == .overflow_only && has_ov_bucket
+				&& normal_val == 1 && ov_val == n_u64 && exact_sum == u64(total_ov + 1)
+				&& mh.tracked_observations == n_u64 && mh.entries.len <= k
+				&& mh.min_bucket_count <= thresh
+			for e in mh.entries {
+				sum_est += e.count_est
+				if e.error > thresh || e.error > mh.min_bucket_count || e.error > e.count_est {
+					bounds_ok = false
+				}
+				for le in e.labels {
+					if le.value.contains('raw-secret-') {
+						no_leak = false
+					}
+				}
+				if e.labels.len == 1 && e.labels[0].key == 'k' && e.labels[0].value == 'hot' {
+					found_hot = true
+					if e.count_est - e.error > true_hot || true_hot > e.count_est {
+						bounds_ok = false
+					}
+				}
+				if e.labels.len == 1 && e.labels[0].key == 'api_token' {
+					found_sec = true
+					if e.labels[0].value != '[REDACTED]' || e.count_est - e.error > true_sec
+						|| true_sec > e.count_est {
+						bounds_ok = false
+					}
+					if text_out == '' {
+						text_out = e.labels[0].value.clone()
+					}
+				}
+			}
+			bool_out = bounds_ok && sum_est == n_u64 && found_hot && found_sec
+			bool_sec = no_leak && found_sec
+		}
+		'meters_hh_all_accepted_bounds' {
+			k := int(ctx.when_int(case_id, 'int_limit')!)
+			n_acc := int(ctx.when_int(case_id, 'int_input')!)
+			mut reg := meters.new_registry(meters.RegistryConfig{
+				max_metrics:           1
+				max_series_per_metric: 3
+				max_total_series:      3
+				max_labels_per_series: 4
+				max_label_key_bytes:   32
+				max_label_value_bytes: 64
+				max_histogram_buckets: 8
+				overflow_policy:       .reject
+				redactor:              red_ref
+				enable_heavy_hitters:  true
+				heavy_hitters:         meters.HeavyHitterConfig{
+					scope:               .all_accepted
+					max_buckets:         k
+					max_key_bytes:       64
+					max_total_key_bytes: k * 64
+				}
+			})!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('hh_acc', '1', 'all accepted')!
+			mut vals := ['a', 'b', 'c']
+			defer {
+				unsafe { (&array(&vals)).free() }
+			}
+			mut true_c := [u64(0), 0, 0]
+			defer {
+				unsafe { true_c.free() }
+			}
+			for i := 0; i < n_acc; i++ {
+				idx := if i % 5 < 3 {
+					0
+				} else if i % 5 == 3 {
+					1
+				} else {
+					2
+				}
+				mut l := [meters.Label{
+					key:   'k'
+					value: vals[idx]
+				}]
+				reg.counter_inc(c, l)!
+				unsafe { l.free() }
+				true_c[idx]++
+			}
+			// Snapshot before rejected calls to verify exact before/after state equality.
+			mut hh_before := reg.heavy_hitters_snapshot()!
+			defer {
+				hh_before.destroy()
+			}
+			// Inject rejected calls (cardinality .reject, reserved label, u64 overflow) -> must not mutate HH.
+			mut rejected_isolated := true
+			mut l_fourth := [meters.Label{
+				key:   'k'
+				value: 'd'
+			}]
+			mut l_bad := [meters.Label{
+				key:   '__bad'
+				value: '1'
+			}]
+			mut l_a := [meters.Label{
+				key:   'k'
+				value: 'a'
+			}]
+			defer {
+				unsafe {
+					l_fourth.free()
+					l_bad.free()
+					l_a.free()
+				}
+			}
+			if _ := reg.counter_inc(c, l_fourth) {
+				rejected_isolated = false
+			} else {
+				if errors.code_of(err) != meters.err_cardinality_exceeded {
+					rejected_isolated = false
+				}
+				errors.destroy_error(err)
+			}
+			if _ := reg.counter_inc(c, l_bad) {
+				rejected_isolated = false
+			} else {
+				if errors.code_of(err) != meters.err_invalid_label {
+					rejected_isolated = false
+				}
+				errors.destroy_error(err)
+			}
+			if _ := reg.counter_add(c, ~u64(0), l_a) {
+				rejected_isolated = false
+			} else {
+				if errors.code_of(err) != meters.err_overflow {
+					rejected_isolated = false
+				}
+				errors.destroy_error(err)
+			}
+
+			mut hh := reg.heavy_hitters_snapshot()!
+			defer {
+				hh.destroy()
+			}
+			mh_pre := hh_before.metrics[0]
+			mh := hh.metrics[0]
+			if mh.tracked_observations != mh_pre.tracked_observations
+				|| mh.dropped_oversized_keys != mh_pre.dropped_oversized_keys
+				|| mh.dropped_byte_budget != mh_pre.dropped_byte_budget
+				|| mh.min_bucket_count != mh_pre.min_bucket_count
+				|| mh.total_key_bytes != mh_pre.total_key_bytes
+				|| mh.entries.len != mh_pre.entries.len {
+				rejected_isolated = false
+			} else {
+				for ei := 0; ei < mh.entries.len; ei++ {
+					if mh.entries[ei].count_est != mh_pre.entries[ei].count_est
+						|| mh.entries[ei].error != mh_pre.entries[ei].error
+						|| mh.entries[ei].key_bytes != mh_pre.entries[ei].key_bytes
+						|| mh.entries[ei].labels.len != mh_pre.entries[ei].labels.len
+						|| mh.entries[ei].labels[0].value != mh_pre.entries[ei].labels[0].value {
+						rejected_isolated = false
+					}
+				}
+			}
+			int_out = i64(mh.tracked_observations)
+			mut sum_est := u64(0)
+			mut seen := [false, false, false]
+			defer {
+				unsafe { seen.free() }
+			}
+			mut bounds_ok := mh.entries.len == 3 && mh.min_bucket_count == 0
+			for e in mh.entries {
+				sum_est += e.count_est
+				if e.labels.len != 1 || e.labels[0].key != 'k' {
+					bounds_ok = false
+					continue
+				}
+				idx := if e.labels[0].value == 'a' {
+					0
+				} else if e.labels[0].value == 'b' {
+					1
+				} else if e.labels[0].value == 'c' {
+					2
+				} else {
+					-1
+				}
+				if idx < 0 || seen[idx] {
+					bounds_ok = false
+					continue
+				}
+				seen[idx] = true
+				if e.count_est != true_c[idx] || e.error != 0 {
+					bounds_ok = false
+				}
+			}
+			bool_out = bounds_ok && seen[0] && seen[1] && seen[2] && sum_est == u64(n_acc)
+			bool_sec = rejected_isolated && mh.tracked_observations == u64(n_acc)
+		}
+		'meters_hh_key_byte_caps' {
+			max_kb := int(ctx.when_int(case_id, 'int_limit')!)
+			max_tot := int(ctx.when_int(case_id, 'int_arg')!)
+			mut reg := meters.new_registry(meters.RegistryConfig{
+				max_metrics:           1
+				max_series_per_metric: 2
+				max_total_series:      2
+				max_labels_per_series: 4
+				max_label_key_bytes:   32
+				max_label_value_bytes: 64
+				max_histogram_buckets: 8
+				overflow_policy:       .overflow_bucket
+				redactor:              red_ref
+				enable_heavy_hitters:  true
+				heavy_hitters:         meters.HeavyHitterConfig{
+					scope:               .all_accepted
+					max_buckets:         4
+					max_key_bytes:       max_kb
+					max_total_key_bytes: max_tot
+				}
+			})!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('hh_cap', '1', 'byte caps')!
+			// 1 + 10 = 11 bytes (<= 16, total 11 <= 24) -> admitted
+			mut l1 := [meters.Label{
+				key:   'k'
+				value: '0123456789'
+			}]
+			// 1 + 10 = 11 bytes (<= 16, total 22 <= 24) -> admitted
+			mut l2 := [meters.Label{
+				key:   'k'
+				value: 'abcdefghij'
+			}]
+			// 1 + 16 = 17 bytes (> 16) -> dropped_oversized_keys = 1
+			mut l_over := [meters.Label{
+				key:   'k'
+				value: '0123456789abcdef'
+			}]
+			// 1 + 9 = 10 bytes (<= 16, but 22 + 10 = 32 > 24) -> dropped_byte_budget = 1
+			mut l_bud := [meters.Label{
+				key:   'k'
+				value: 'zzzzzzzzz'
+			}]
+			defer {
+				unsafe {
+					l1.free()
+					l2.free()
+					l_over.free()
+					l_bud.free()
+				}
+			}
+			reg.counter_inc(c, l1)!
+			reg.counter_inc(c, l2)!
+			reg.counter_inc(c, l_over)!
+			reg.counter_inc(c, l_bud)!
+
+			mut snap := reg.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			mut exact_sum := u64(0)
+			for sr in snap.metrics[0].series {
+				exact_sum += sr.counter_val
+			}
+			mut hh := reg.heavy_hitters_snapshot()!
+			defer {
+				hh.destroy()
+			}
+			mh := hh.metrics[0]
+			int_out = i64(mh.tracked_observations)
+			int_sec = i64(mh.dropped_oversized_keys)
+			int_tert = i64(mh.dropped_byte_budget)
+			bool_out = mh.total_key_bytes <= max_tot && mh.total_key_bytes == 22 && exact_sum == 4
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -391,6 +863,11 @@ fn test_observe_meters_contract() ! {
 		'sensitive-label-key-redacted-and-cardinality-collapsed',
 		'cross-registry-handle-rejected',
 		'registry-invalid-config-rejected',
+		'heavy-hitters-disabled-by-default-and-exact-totals-unchanged',
+		'heavy-hitters-invalid-config-rejected',
+		'heavy-hitters-overflow-only-tracks-redacted-top-keys-without-altering-overflow-bucket',
+		'heavy-hitters-all-accepted-bounds-and-rejected-isolation',
+		'heavy-hitters-key-byte-caps-enforced-with-visible-drops',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observe-meters'

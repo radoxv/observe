@@ -7,7 +7,7 @@ Runtime dependencies: `base.errors`, `base.clock`, `base.context`, `math`, `sync
 
 ## Responsibility
 
-Root Layer-0 module providing `observe.version` (`'0.1.0'`) and shared
+Root Layer-0 module providing `observe.version` (`'0.2.0'`) and shared
 observability primitives reused across `logs`, `meters`, `traces`, and `sinks`
 without circular imports or global singletons:
 - `ClockRef`: zero-boxing borrowed wall (`base.clock.Timestamp`) + monotonic
@@ -38,7 +38,7 @@ without circular imports or global singletons:
 ## Public API
 
 ### Constants & Enums
-- `pub const version = '0.1.0'`
+- `pub const version = '0.2.0'`
 - `pub const trace_id_bytes = 16`
 - `pub const span_id_bytes = 8`
 - `pub const traceparent_v00_len = 55`

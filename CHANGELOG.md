@@ -4,6 +4,15 @@ All notable changes to `radoxv/observe` are documented in this file.
 
 ## [Unreleased]
 
+## 0.2.0
+
+- `observe.meters`: added an opt-in per-metric Space-Saving heavy-hitter diagnostic view (`HeavyHitterScope`, `HeavyHitterConfig`, `HeavyHitterEntry`, `MetricHeavyHitters`, `HeavyHitterSnapshot`, `RegistryConfig.validate()`, `HeavyHitterConfig.validate()`, and `MeterRegistry.heavy_hitters_snapshot()`):
+  - Disabled by default (`enable_heavy_hitters: false`, zero drift for existing consumers); exact `MeterSnapshot` totals, `.reject`, and `.overflow_bucket` (`__overflow__="true"`) remain completely unchanged.
+  - Validates, redacts (`RedactorRef`), and canonicalizes labels before admission; deep-clones stored label tuples under explicit per-key (`max_key_bytes`) and aggregate per-metric (`max_total_key_bytes`) byte ceilings with visible drop counters (`dropped_oversized_keys`, `dropped_byte_budget`).
+  - Explicitly frees replaced label strings on minimum-bucket eviction and on idempotent `destroy()`, verified leak-free under `-gc none` ASan/LSan/UBSan (`make lsan`) and race-free under ThreadSanitizer (`make tsan`).
+  - Added differential frequency-map oracle laws over uniform and Zipf streams (`meters/meters_laws_test.v`) and 5 new DRIFT behavioural contract cases in `.drift/contracts/observe-meters.toml`.
+- CI: updated pinned `radoxv/base` dependency ref in `.github/workflows/ci.yml` to `v0.2.4`.
+
 ## 0.1.0 — 2026-12-11
 
 Initial open-source release under the MIT License.

@@ -29,12 +29,14 @@ const max_metric_unit_bytes = 32
 const max_metric_desc_bytes = 256
 const max_u64_val = ~u64(0)
 
+// CardinalityOverflowPolicy selects how unseen label series beyond configured caps are handled.
 pub enum CardinalityOverflowPolicy {
 	unset
 	reject
 	overflow_bucket
 }
 
+// InstrumentKind identifies the metric instrument family of a registered metric.
 pub enum InstrumentKind {
 	unset
 	counter
@@ -42,12 +44,15 @@ pub enum InstrumentKind {
 	histogram
 }
 
+// Label is a caller-supplied metric label key/value pair.
 pub struct Label {
 pub:
 	key   string
 	value string
 }
 
+// RegistryConfig configures bounds, redaction, overflow policy, and optional
+// Space-Saving heavy-hitter diagnostics for a MeterRegistry.
 pub struct RegistryConfig {
 pub:
 	max_metrics           int
@@ -59,8 +64,40 @@ pub:
 	max_histogram_buckets int
 	overflow_policy       CardinalityOverflowPolicy
 	redactor              observe.RedactorRef
+	enable_heavy_hitters  bool
+	heavy_hitters         HeavyHitterConfig
 }
 
+// validate verifies that c has valid cardinality bounds, overflow policy,
+// redactor, and consistent opt-in heavy-hitter configuration.
+pub fn (c RegistryConfig) validate() ! {
+	if c.max_metrics < 1 || c.max_series_per_metric < 1 || c.max_total_series < 1
+		|| c.max_labels_per_series < 0 || c.max_label_key_bytes < 1
+		|| c.max_label_value_bytes < 1 || c.max_histogram_buckets < 1
+		|| c.overflow_policy == .unset || !c.redactor.is_valid() {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid registry configuration')
+	}
+	if c.redactor.replacement().len > c.max_label_value_bytes {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'redactor replacement exceeds max_label_value_bytes')
+	}
+	if c.overflow_policy == .overflow_bucket
+		&& (c.max_series_per_metric < 2 || c.max_total_series < c.max_metrics) {
+		return errors.new_literal(err_invalid_config, .invalid_input, 'overflow_bucket requires max_series_per_metric >= 2 and max_total_series >= max_metrics')
+	}
+	if c.enable_heavy_hitters {
+		c.heavy_hitters.validate()!
+		if c.heavy_hitters.scope == .overflow_only && c.overflow_policy != .overflow_bucket {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'overflow_only heavy hitters require overflow_bucket policy')
+		}
+	} else {
+		if c.heavy_hitters.scope != .unset || c.heavy_hitters.max_buckets != 0
+			|| c.heavy_hitters.max_key_bytes != 0 || c.heavy_hitters.max_total_key_bytes != 0 {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'heavy_hitters fields must be zero when enable_heavy_hitters is false')
+		}
+	}
+}
+
+// RegistryStats reports point-in-time cardinality and observation counters for a MeterRegistry.
 pub struct RegistryStats {
 pub:
 	metric_count           int
@@ -70,6 +107,7 @@ pub:
 	total_observations     u64
 }
 
+// CounterHandle is an opaque, registry-bound handle to a registered monotonic u64 counter.
 pub struct CounterHandle {
 	state_addr u64
 	birth_ns   u64
@@ -82,6 +120,7 @@ pub fn (h CounterHandle) is_valid() bool {
 	return h.valid && h.state_addr != 0 && h.metric_idx >= 0
 }
 
+// GaugeHandle is an opaque, registry-bound handle to a registered finite f64 gauge.
 pub struct GaugeHandle {
 	state_addr u64
 	birth_ns   u64
@@ -94,6 +133,7 @@ pub fn (h GaugeHandle) is_valid() bool {
 	return h.valid && h.state_addr != 0 && h.metric_idx >= 0
 }
 
+// HistogramHandle is an opaque, registry-bound handle to a registered explicit-bucket histogram.
 pub struct HistogramHandle {
 	state_addr u64
 	birth_ns   u64
@@ -106,12 +146,14 @@ pub fn (h HistogramHandle) is_valid() bool {
 	return h.valid && h.state_addr != 0 && h.metric_idx >= 0
 }
 
+// LabelEntry is an owned canonical label key/value entry inside snapshots.
 pub struct LabelEntry {
 pub:
 	key   string
 	value string
 }
 
+// SeriesSnapshot is an owned point-in-time snapshot of one metric series.
 pub struct SeriesSnapshot {
 pub:
 	labels          []LabelEntry
@@ -125,6 +167,7 @@ pub:
 	hist_buckets    []u64
 }
 
+// MetricSnapshot is an owned point-in-time snapshot of one registered metric and its series.
 pub struct MetricSnapshot {
 pub:
 	name        string
@@ -135,6 +178,7 @@ pub:
 	series      []SeriesSnapshot
 }
 
+// MeterSnapshot is an owned, deterministically sorted snapshot of all metrics in a MeterRegistry.
 pub struct MeterSnapshot {
 pub:
 	metrics []MetricSnapshot
@@ -214,6 +258,7 @@ mut:
 	normal_count   int
 	has_overflow   bool
 	overflow_index int
+	hh             HeavyHitterState
 }
 
 struct MeterRegistryState {
@@ -528,6 +573,7 @@ fn free_registry_state(mut st MeterRegistryState) {
 		if m.series.cap > 0 {
 			unsafe { m.series.free() }
 		}
+		free_heavy_hitter_state(mut m.hh)
 	}
 	if st.metrics.cap > 0 {
 		unsafe { st.metrics.free() }
@@ -542,19 +588,7 @@ fn free_registry_state(mut st MeterRegistryState) {
 
 // new_registry constructs a validated MeterRegistry with bounded cardinality.
 pub fn new_registry(cfg RegistryConfig) !MeterRegistry {
-	if cfg.max_metrics < 1 || cfg.max_series_per_metric < 1 || cfg.max_total_series < 1
-		|| cfg.max_labels_per_series < 0 || cfg.max_label_key_bytes < 1
-		|| cfg.max_label_value_bytes < 1 || cfg.max_histogram_buckets < 1
-		|| cfg.overflow_policy == .unset || !cfg.redactor.is_valid() {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'invalid registry configuration')
-	}
-	if cfg.redactor.replacement().len > cfg.max_label_value_bytes {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'redactor replacement exceeds max_label_value_bytes')
-	}
-	if cfg.overflow_policy == .overflow_bucket
-		&& (cfg.max_series_per_metric < 2 || cfg.max_total_series < cfg.max_metrics) {
-		return errors.new_literal(err_invalid_config, .invalid_input, 'overflow_bucket requires max_series_per_metric >= 2 and max_total_series >= max_metrics')
-	}
+	cfg.validate()!
 	st := &MeterRegistryState{
 		ref_count:              1
 		mtx:                    sync.new_mutex()
@@ -759,6 +793,7 @@ pub fn (r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label)
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
 		return
 	}
 	if target_idx == -1 {
@@ -771,6 +806,7 @@ pub fn (r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label)
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
 		return
 	}
 	m.overflow_index = m.series.len
@@ -783,6 +819,7 @@ pub fn (r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label)
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
+	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
 }
 
 // counter_inc increments the counter series identified by (h, labels) by 1.
@@ -821,6 +858,7 @@ pub fn (r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) ! {
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
 		return
 	}
 	if target_idx == -1 {
@@ -833,6 +871,7 @@ pub fn (r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) ! {
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
 		return
 	}
 	m.overflow_index = m.series.len
@@ -845,6 +884,7 @@ pub fn (r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) ! {
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
+	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
 }
 
 // gauge_add adds finite delta to the gauge series identified by (h, labels).
@@ -882,6 +922,7 @@ pub fn (r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) ! {
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
 		return
 	}
 	if target_idx == -1 {
@@ -894,6 +935,7 @@ pub fn (r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) ! {
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
 		return
 	}
 	m.overflow_index = m.series.len
@@ -906,6 +948,7 @@ pub fn (r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) ! {
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
+	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
 }
 
 // histogram_observe records a finite observation into the histogram series identified by (h, labels).
@@ -961,6 +1004,7 @@ pub fn (r MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels 
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
 		return
 	}
 	mut buckets := []u64{len: m.bounds.len + 1, init: 0}
@@ -979,6 +1023,7 @@ pub fn (r MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels 
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
+		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
 		return
 	}
 	m.overflow_index = m.series.len
@@ -995,6 +1040,7 @@ pub fn (r MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels 
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
+	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
 }
 
 fn clone_series_snapshot(sr SeriesData) SeriesSnapshot {
