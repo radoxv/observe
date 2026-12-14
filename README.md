@@ -126,7 +126,7 @@ with `vlib/log`, `vlib/metrics`, and `vlib/trace`.
 | :--- | :--- | :--- |
 | [Observe](docs/modules/observe.md) | `import observe` | `ClockRef`, W3C `TraceId`/`SpanId`/`TraceContext` (`traceparent`), `IdGenerator`, typed `Attr`, policy `Redactor` |
 | [Logs](docs/modules/logs.md) | `import observe.logs` | `Level`, `LogSinkRef`, `LogRecord`, thread-safe `Logger` with level filtering, redaction, and trace correlation |
-| [Meters](docs/modules/meters.md) | `import observe.meters` | Cardinality-bounded `MeterRegistry`, counter/gauge/histogram handles, `.reject`/`.overflow_bucket`, `MeterSnapshot` |
+| [Meters](docs/modules/meters.md) | `import observe.meters` | Cardinality-bounded `MeterRegistry`, counter/gauge/histogram handles, `.reject`/`.overflow_bucket`, `MeterSnapshot`, opt-in Space-Saving heavy-hitter view |
 | [Traces](docs/modules/traces.md) | `import observe.traces` | Deterministic `SamplerConfig`, `SpanSinkRef`, `Tracer` with `base.context` propagation, `Span` attributes and events |
 | [Sinks](docs/modules/sinks.md) | `import observe.sinks` | Zero-network sinks (`NullSink`, `MemorySink`, `RingSink`, `WriterSink`, fanout), JSONL and Prometheus 0.0.4 formatters |
 
@@ -143,8 +143,8 @@ as `radoxv/wire` and `radoxv/flow`.
 
 Pins live in [`.v-version`](.v-version), [`tools/v-commit`](tools/v-commit),
 [`vlint.toml`](vlint.toml), [`tools/drift/cli-version`](tools/drift/cli-version),
-and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 55
-cases, all owner-approved). Install `radoxv/base` in `~/.vmodules` or as a
+and [`.github/workflows/ci.yml`](.github/workflows/ci.yml) (5 contracts / 60
+cases). Install `radoxv/base` in `~/.vmodules` or as a
 sibling checkout.
 
 ```sh

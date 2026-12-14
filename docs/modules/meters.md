@@ -1,7 +1,7 @@
 # Module `observe.meters`
 
 Import: `import observe.meters`
-Source: `meters/meters.v`
+Source: `meters/meters.v`, `meters/heavy_hitters.v`
 Error codes: `40200..40299`
 Runtime dependencies: `observe`, `base.errors`, `math`, `sync`, `sync.stdatomic`, `time`.
 
@@ -11,13 +11,15 @@ Bounded-cardinality metric instrumentation with zero global registry singleton:
 monotonic `u64` counters, finite `f64` gauges, explicit-bucket histograms with
 exact bin conservation, label validation/canonicalization/redaction, strict
 per-metric and global series limits (`.reject` or `.overflow_bucket`),
-registry-bound handles, and deterministically sorted `MeterSnapshot`s.
+registry-bound handles, deterministically sorted `MeterSnapshot`s, and an
+opt-in per-metric Space-Saving heavy-hitter diagnostic view
+(`HeavyHitterSnapshot`).
 
 ## Error Codes
 
 | Constant | Code | `base.errors.Code` | Trigger |
 |---|---|---|---|
-| `err_invalid_config` | `40201` | `.invalid_input` | Invalid bounds, `.unset` overflow policy, `.overflow_bucket` with `max_series_per_metric < 2` or `max_total_series < max_metrics`, invalid `redactor`, or `replacement.len > max_label_value_bytes` |
+| `err_invalid_config` | `40201` | `.invalid_input` | Invalid bounds, `.unset` overflow policy, `.overflow_bucket` with `max_series_per_metric < 2` or `max_total_series < max_metrics`, invalid `redactor`, `replacement.len > max_label_value_bytes`, invalid `HeavyHitterConfig` (`.unset` scope, out-of-range `max_buckets`, non-positive `max_key_bytes`, `max_total_key_bytes < max_key_bytes`), `.overflow_only` paired with `.reject`, or non-zero `heavy_hitters` fields when `enable_heavy_hitters == false` |
 | `err_uninitialized` | `40202` | `.invalid_input` | Operation on zero-value or destroyed `MeterRegistry` |
 | `err_closed` | `40203` | `.closed` | Registration or observation after `close()` |
 | `err_invalid_name` | `40204` | `.invalid_input` | Empty, `>128`-byte, or non-Prometheus-0.0.4 (`[a-zA-Z_:][a-zA-Z0-9_:]*`) metric name, unit `>32` bytes, description `>256` bytes, or invalid UTF-8 / control bytes |
@@ -48,6 +50,20 @@ pub enum InstrumentKind {
 	histogram
 }
 
+pub enum HeavyHitterScope {
+	unset
+	overflow_only
+	all_accepted
+}
+
+pub struct HeavyHitterConfig {
+pub:
+	scope               HeavyHitterScope
+	max_buckets         int
+	max_key_bytes       int
+	max_total_key_bytes int
+}
+
 pub struct Label {
 pub:
 	key   string
@@ -65,8 +81,14 @@ pub:
 	max_histogram_buckets int
 	overflow_policy       CardinalityOverflowPolicy
 	redactor              observe.RedactorRef
+	enable_heavy_hitters  bool
+	heavy_hitters         HeavyHitterConfig
 }
+```
+- `(c HeavyHitterConfig) validate() !` (zero values and `.unset` scope fail closed with `err_invalid_config`)
+- `(c RegistryConfig) validate() !` (called by `new_registry`; requires `heavy_hitters` to be zero when `enable_heavy_hitters == false` and rejects `.overflow_only` with `.reject`)
 
+```v
 pub struct RegistryStats {
 pub:
 	metric_count           int
@@ -122,8 +144,39 @@ pub struct MeterSnapshot {
 pub:
 	metrics []MetricSnapshot
 }
+
+pub struct HeavyHitterEntry {
+pub:
+	labels    []LabelEntry
+	count_est u64
+	error     u64
+	key_bytes int
+}
+
+pub struct MetricHeavyHitters {
+pub:
+	name                   string
+	kind                   InstrumentKind
+	max_buckets            int
+	max_key_bytes          int
+	max_total_key_bytes    int
+	tracked_observations   u64
+	dropped_oversized_keys u64
+	dropped_byte_budget    u64
+	min_bucket_count       u64
+	total_key_bytes        int
+	entries                []HeavyHitterEntry
+}
+
+pub struct HeavyHitterSnapshot {
+pub:
+	enabled bool
+	scope   HeavyHitterScope
+	metrics []MetricHeavyHitters
+}
 ```
 - `(mut s MeterSnapshot) destroy()` (idempotent under `-gc none`)
+- `(mut s HeavyHitterSnapshot) destroy()` (idempotent under `-gc none`)
 
 ### `MeterRegistry` (ref-counted shared handle; thread-safe `&MeterRegistry` ops)
 - `new_registry(cfg RegistryConfig) !MeterRegistry`
@@ -137,6 +190,7 @@ pub:
 - `(r &MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) !`
 - `(r &MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels []Label) !`
 - `(r &MeterRegistry) snapshot() !MeterSnapshot` (readable even after `close()`, fails only if uninitialized/destroyed)
+- `(r &MeterRegistry) heavy_hitters_snapshot() !HeavyHitterSnapshot` (readable even after `close()`; returns `enabled: false, scope: .unset, metrics: []` when disabled)
 - `(r &MeterRegistry) stats() RegistryStats`
 - `(r &MeterRegistry) is_closed() bool`
 - `(mut r MeterRegistry) close()`
@@ -178,3 +232,50 @@ pub:
      `hist_min` and `hist_max` initialize from the first accepted sample;
      `hist_count == max_u64` (`40213`) and `hist_sum + value` overflow to
      `+/-Inf` (`40212`) are checked before mutating any bin or series.
+5. **Opt-in Space-Saving heavy-hitter diagnostic view (default OFF):**
+   - Disabled by default (`enable_heavy_hitters: false`, zero drift and zero
+     extra heap allocations). Enabling it NEVER alters exact `MeterSnapshot`
+     totals, series counts, `.reject`, or `.overflow_bucket` (`__overflow__="true"`).
+   - **Definition of `N` & scope/rejected semantics:** Each admitted in-scope
+     observation contributes unit weight `1` across counters, gauges, and
+     histograms (`counter_add(h, 0, ...)` is an accepted observation with
+     weight `1`). Under `.all_accepted`, every accepted observation (normal
+     and overflow) is in scope; under `.overflow_only`, only accepted
+     observations routed to `.overflow_bucket` are in scope. Rejected calls
+     (`err_invalid_handle`, `err_closed`, `err_invalid_label`,
+     `err_duplicate_label`, `err_nan_or_inf`, `err_overflow`, and `.reject`
+     `err_cardinality_exceeded`) NEVER mutate heavy-hitter state.
+   - **Pre-admission validation, redaction, and bounded memory:** Labels
+     are validated, redacted (`RedactorRef`), and canonicalized BEFORE entering
+     Space-Saving; stored label tuples are deep-cloned and replaced strings are
+     explicitly freed on minimum-bucket eviction and `destroy()`. Label-payload
+     key byte length (`sum(key.len + value.len)`) is strictly capped per key
+     (`max_key_bytes`) and in aggregate per metric (`max_total_key_bytes`);
+     observations that cannot fit increment `dropped_oversized_keys` or
+     `dropped_byte_budget` without affecting exact metric totals or
+     `tracked_observations` (`N`). `max_buckets` is capped at `65536` per
+     metric (structural storage for `slots`, `heap`, and the power-of-2 hash
+     table is allocated lazily on the first admitted observation at ~104 bytes
+     per bucket plus cloned label arrays/strings). To avoid pre-full or
+     eviction byte-budget drops (including budget exhaustion freezing the
+     tracked set before `max_buckets` fills), configure
+     `max_total_key_bytes >= max_buckets * max_key_bytes`; when configured
+     tighter, Space-Saving never evicts prematurely before `max_buckets` fills
+     (preserving `error <= N / k` over the admitted stream), and all drops are
+     surfaced via `dropped_byte_budget`. Prior to `u64` counter saturation,
+     `in_scope_accepted == tracked_observations + dropped_oversized_keys +
+     dropped_byte_budget`.
+   - **Snapshot concurrency & O(k log k) deterministic ordering:**
+     `heavy_hitters_snapshot()` deep-copies bucket state in O(k) under the
+     registry mutex, releases the mutex, and sorts metrics (`name` ascending)
+     and entries (`count_est` descending, `error` ascending, canonical `labels`
+     ascending) via in-place O(k log k) heapsort.
+   - **Mathematical guarantees over `N = tracked_observations` admitted events
+     with `k = max_buckets`:**
+     - `sum(entry.count_est) == N`, `entries.len <= k`, `min_bucket_count <= N / k`
+       (`0` while `entries.len < k`, over the admitted stream).
+     - Every tracked key satisfies `count_est - error <= true_count <= count_est`
+       and `error <= min_bucket_count <= N / k`.
+     - Every untracked admitted key satisfies `true_count <= min_bucket_count <= N / k`.
+     - Every admitted key with `true_count > N / k` is guaranteed present in
+       `entries`.

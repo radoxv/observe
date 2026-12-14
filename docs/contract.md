@@ -12,7 +12,7 @@ design intent; approved DRIFT contracts define verified behaviour.
 |---|---|---|---|
 | `observe-core` | `observe` | `observe.v`, `observe_test.v`, `observe_laws_test.v` | 11 |
 | `observe-logs` | `observe.logs` | `logs/**` | 11 |
-| `observe-meters` | `observe.meters` | `meters/**` | 11 |
+| `observe-meters` | `observe.meters` | `meters/**` | 16 |
 | `observe-traces` | `observe.traces` | `traces/**` | 11 |
 | `observe-sinks` | `observe.sinks` | `sinks/**` | 11 |
 
@@ -70,6 +70,11 @@ observed results into the `observe-api@1` profile fields:
 | `meters_sensitive_label_collapse` | `int_input` (distinct secret values) | Observe `int_input` distinct values under sensitive key `api_token`: `int_output = series.len`, `int_secondary = series[0].counter_val`, `bool_output = no_raw_secret_in_snapshot`, `text_output = series[0].labels[0].value` |
 | `meters_cross_registry_handle` | none | Use `reg1` handle on `reg2`: `ok = false`, `error_code = "40206"`, `category = "invalid_input"` |
 | `meters_invalid_config` | none | Call `meters.new_registry(meters.RegistryConfig{})`: `ok = false`, `error_code = "40201"`, `category = "invalid_input"` |
+| `meters_hh_disabled_default` | `int_input` (counter delta) | Construct default registry (`enable_heavy_hitters: false`), add delta, inspect both snapshots: `bool_output = hh.enabled` (`false`), `int_output = hh.metrics.len` (`0`), `int_secondary = exact counter_val` |
+| `meters_hh_invalid_config` | none | Validate zero `HeavyHitterConfig{}` and invalid `RegistryConfig` combinations (`.overflow_only` with `.reject`, `max_total_key_bytes < max_key_bytes`, non-zero `heavy_hitters` while disabled): `ok = false`, `error_code = "40201"`, `category = "invalid_input"`, `bool_output = all_rejected_40201` |
+| `meters_hh_overflow_only_redacted` | `int_limit` (`k`), `int_input` (overflow observations) | Under `.overflow_bucket` + `.overflow_only`, stream hot key, distinct secret values under `api_token`, and cold tail keys: `int_output = exact series.len` (`2`), `bool_output = exact_overflow_and_space_saving_bounds_ok`, `bool_secondary = no_secret_leak_and_redacted_collapsed`, `text_output = "[REDACTED]"` |
+| `meters_hh_all_accepted_bounds` | `int_limit` (`k`), `int_input` (accepted observations) | Under `.reject` + `.all_accepted`, stream `int_input` accepted calls plus rejected calls (cardinality `.reject`, reserved label, `u64` overflow): `int_output = tracked_observations`, `bool_output = exact_oracle_bounds_ok`, `bool_secondary = rejected_calls_isolated` |
+| `meters_hh_key_byte_caps` | `int_limit` (`max_key_bytes`), `int_arg` (`max_total_key_bytes`) | Stream 2 admitted keys, 1 oversized key (`> max_key_bytes`), and 1 key exceeding aggregate budget (`> max_total_key_bytes`): `int_output = tracked_observations`, `int_secondary = dropped_oversized_keys`, `int_tertiary = dropped_byte_budget`, `bool_output = byte_cap_held_and_exact_total_conserved` |
 
 ### `observe-traces` (`tools/drift/tests/observe_traces_drift_test.v`)
 

@@ -123,6 +123,64 @@ then.ok = false
 then.error_code = "40201"
 then.category = "invalid_input"
 
+[cases.heavy-hitters-disabled-by-default-and-exact-totals-unchanged]
+at = ["unit"]
+writes = []
+when.operation = "meters_hh_disabled_default"
+when.int_input = 3
+then.ok = true
+then.error_code = ""
+then.bool_output = false
+then.int_output = 0
+then.int_secondary = 3
+
+[cases.heavy-hitters-invalid-config-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_hh_invalid_config"
+then.ok = false
+then.error_code = "40201"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.heavy-hitters-overflow-only-tracks-redacted-top-keys-without-altering-overflow-bucket]
+at = ["unit"]
+writes = []
+when.operation = "meters_hh_overflow_only_redacted"
+when.int_limit = 4
+when.int_input = 30
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.bool_output = true
+then.bool_secondary = true
+then.text_output = "[REDACTED]"
+
+[cases.heavy-hitters-all-accepted-bounds-and-rejected-isolation]
+at = ["unit"]
+writes = []
+when.operation = "meters_hh_all_accepted_bounds"
+when.int_limit = 4
+when.int_input = 50
+then.ok = true
+then.error_code = ""
+then.int_output = 50
+then.bool_output = true
+then.bool_secondary = true
+
+[cases.heavy-hitters-key-byte-caps-enforced-with-visible-drops]
+at = ["unit"]
+writes = []
+when.operation = "meters_hh_key_byte_caps"
+when.int_limit = 16
+when.int_arg = 24
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 1
+then.int_tertiary = 1
+then.bool_output = true
+
 [approval]
 behavior_ref = "dr2b:754c71b06396"
 assurance_ref = "dr2a:c846e5160339"

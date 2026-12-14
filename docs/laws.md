@@ -97,6 +97,24 @@ oracles).
   valid `[]Label` slice always resolves to the exact same canonical series;
   distinct secret values under a sensitive label key collapse to the single
   redacted value `policy.replacement` (cardinality = 1, zero secret leak).
+- **Space-Saving heavy-hitter differential oracle law (uniform, Zipf, overflow
+  parity, rejected isolation, and tight key-byte budgets):** Against an
+  independent exact frequency-map oracle over pinned-seed uniform and Zipf
+  streams:
+  - `sum(entry.count_est) == tracked_observations == N`, `entries.len <= k`,
+    and `min_bucket_count <= N / k` (`0` while non-full).
+  - For every tracked key: `count_est - error <= true_count <= count_est` and
+    `error <= min_bucket_count <= N / k`.
+  - For every absent key: `true_count <= min_bucket_count <= N / k`; every key
+    with `true_count > N / k` is present in `entries`.
+  - Exact `MeterSnapshot` and `RegistryStats` are identical whether
+    `enable_heavy_hitters` is `false` or `true`; rejected observations never
+    mutate heavy-hitter state; `total_key_bytes <= max_total_key_bytes` and
+    (prior to `u64` counter saturation) `in_scope_accepted ==
+    tracked_observations + dropped_oversized_keys + dropped_byte_budget` hold
+    under tight byte budgets (verified step-by-step against an independent
+    linear-scan reference model); zero raw secret bytes appear in
+    `HeavyHitterSnapshot`.
 
 ## 4. `observe.traces` (`traces/traces_laws_test.v`)
 
