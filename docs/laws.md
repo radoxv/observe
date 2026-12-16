@@ -31,6 +31,16 @@ oracles).
   boundaries), the sanitized output equals `policy.replacement`, sets
   `is_redacted() == true`, zeroes all scalar fields, and NEVER contains the raw
   secret substring.
+- **Adaptive Aho-Corasick differential & lookahead-state parity law:** Against
+  an independent naive byte-by-byte linear reference oracle over overlapping,
+  nested, whitespace-only, quote/whitespace/delimiter-ending, duplicate, shared
+  key/value, and multi-byte UTF-8 patterns plus pinned-seed randomized inputs,
+  all three production scanning modes — small-pattern linear fast path (`< 8`
+  patterns), dense alphabet-compressed Aho-Corasick DFA (`>= 8` patterns), and
+  forced sparse CSR Aho-Corasick fallback — produce 100% bit-for-bit identical
+  `is_sensitive_key` and `is_sensitive_text` verdicts. A test-only chunk-split
+  harness in `observe_laws_test.v` additionally verifies the 3-state lookahead
+  transition logic across arbitrary 1-byte and random chunk boundaries.
 - **UTF-8 truncation validity law:** For arbitrary valid multi-byte UTF-8
   strings (1-, 2-, 3-, and 4-byte runes) and every `max_bytes >= 1`,
   `truncate` produces a prefix of length `<= max_bytes` that is itself valid
@@ -115,6 +125,20 @@ oracles).
     under tight byte budgets (verified step-by-step against an independent
     linear-scan reference model); zero raw secret bytes appear in
     `HeavyHitterSnapshot`.
+- **`WorkerMeterShard` linearization differential oracle law:** Against both an
+  independent unsharded `MeterRegistry` reference oracle and an independent
+  arithmetic sum/count accumulator across `.reject` and `.overflow_bucket`
+  policies with pinned-seed randomized mixed direct + 4-shard counter adds
+  (including `delta == 0`, permuted/redacted labels) and histogram observations
+  (including non-dyadic `0.1`, `1/3`, `-0.0`, and signed values), interleaved
+  `flush()`, live 2PL mid-stream `snapshot()` / `stats()`, and `close()`
+  produce identical error codes, exact series/bucket counts, exact
+  `counter_val` / `hist_count` / `hist_min` / `hist_max` / `RegistryStats`,
+  `hist_sum` within declared mixed tolerance
+  (`<= (N + 1) * 1e-12 * sum(|x_i|) + 1e-12` for well-conditioned sums away
+  from `max_f64` boundary rounding), identical Space-Saving tracked observation
+  totals, and strictly non-mutating atomic aggregate `u64` (`40213`) / `f64`
+  (`40212`) overflow rejections.
 
 ## 4. `observe.traces` (`traces/traces_laws_test.v`)
 

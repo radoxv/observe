@@ -28,6 +28,7 @@ const max_metric_name_bytes = 128
 const max_metric_unit_bytes = 32
 const max_metric_desc_bytes = 256
 const max_u64_val = ~u64(0)
+const series_hash_threshold = 8
 
 // CardinalityOverflowPolicy selects how unseen label series beyond configured caps are handled.
 pub enum CardinalityOverflowPolicy {
@@ -236,15 +237,19 @@ pub fn (mut s MeterSnapshot) destroy() {
 
 struct SeriesData {
 mut:
-	labels          []LabelEntry
-	overflow_bucket bool
-	counter_val     u64
-	gauge_val       f64
-	hist_count      u64
-	hist_sum        f64
-	hist_min        f64
-	hist_max        f64
-	hist_buckets    []u64
+	labels                  []LabelEntry
+	label_hash              u64
+	overflow_bucket         bool
+	counter_val             u64
+	counter_credit_avail    u64
+	gauge_val               f64
+	hist_count              u64
+	hist_count_credit_avail u64
+	hist_sum                f64
+	hist_sum_leased_mag     f64
+	hist_min                f64
+	hist_max                f64
+	hist_buckets            []u64
 }
 
 struct MetricDef {
@@ -255,6 +260,8 @@ mut:
 	kind           InstrumentKind
 	bounds         []f64
 	series         []SeriesData
+	series_ht      []int
+	series_ht_mask int
 	normal_count   int
 	has_overflow   bool
 	overflow_index int
@@ -264,12 +271,15 @@ mut:
 struct MeterRegistryState {
 mut:
 	ref_count              i64
-	mtx                    &sync.Mutex = unsafe { nil }
+	closed_flag            i64
+	mtx                    &sync.Mutex       = unsafe { nil }
+	shards_head            &WorkerShardState = unsafe { nil }
 	birth_ns               u64
 	closed                 bool
 	alive                  bool
 	cfg                    RegistryConfig
 	metrics                []MetricDef
+	scratch_labels         []Label
 	total_normal_series    int
 	total_series           int
 	cardinality_rejections u64
@@ -284,19 +294,28 @@ mut:
 }
 
 fn has_control_bytes(s string) bool {
-	for i := 0; i < s.len; i++ {
-		b := s[i]
-		if b < 0x20 || b == 0x7f {
-			return true
+	if s == '' {
+		return false
+	}
+	slen := s.len
+	unsafe {
+		p := s.str
+		for i := 0; i < slen; i++ {
+			b := p[i]
+			if b < 0x20 || b == 0x7f {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+@[inline]
 fn is_ascii_alpha(b u8) bool {
 	return (b >= `a` && b <= `z`) || (b >= `A` && b <= `Z`)
 }
 
+@[inline]
 fn is_ascii_digit(b u8) bool {
 	return b >= `0` && b <= `9`
 }
@@ -329,23 +348,27 @@ fn is_valid_meta_text(s string, max_bytes int) bool {
 }
 
 fn is_valid_label_key(key string, max_bytes int, is_histogram bool) bool {
-	if key == '' || key.len > max_bytes {
+	klen := key.len
+	if klen == 0 || klen > max_bytes {
 		return false
 	}
-	if key.len >= 2 && key[0] == `_` && key[1] == `_` {
-		return false
-	}
-	if is_histogram && key == 'le' {
-		return false
-	}
-	b0 := key[0]
-	if !is_ascii_alpha(b0) && b0 != `_` {
-		return false
-	}
-	for i := 1; i < key.len; i++ {
-		b := key[i]
-		if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != `_` {
+	unsafe {
+		p := key.str
+		b0 := p[0]
+		if klen >= 2 && b0 == `_` && p[1] == `_` {
 			return false
+		}
+		if is_histogram && klen == 2 && b0 == `l` && p[1] == `e` {
+			return false
+		}
+		if !is_ascii_alpha(b0) && b0 != `_` {
+			return false
+		}
+		for i := 1; i < klen; i++ {
+			b := p[i]
+			if !is_ascii_alpha(b) && !is_ascii_digit(b) && b != `_` {
+				return false
+			}
 		}
 	}
 	return true
@@ -401,19 +424,16 @@ fn validate_bounds(bounds []f64, max_buckets int) bool {
 	return true
 }
 
-fn validate_and_sort_labels(labels []Label, cfg RegistryConfig, is_histogram bool) ![]Label {
+fn validate_and_sort_labels_into(labels []Label, cfg RegistryConfig, is_histogram bool, mut scratch []Label) !int {
 	if labels.len > cfg.max_labels_per_series {
 		return errors.new_literal(err_invalid_label, .invalid_input, 'too many labels on series')
 	}
+	if labels.len == 0 {
+		return 0
+	}
 	max_in := cfg.redactor.max_input_bytes()
 	rep := cfg.redactor.replacement()
-	mut sorted := []Label{cap: labels.len}
-	mut ok := false
-	defer {
-		if !ok && sorted.cap > 0 {
-			unsafe { sorted.free() }
-		}
-	}
+	mut n := 0
 	for i := 0; i < labels.len; i++ {
 		lbl := labels[i]
 		if !is_valid_label_key(lbl.key, cfg.max_label_key_bytes, is_histogram) {
@@ -432,32 +452,32 @@ fn validate_and_sort_labels(labels []Label, cfg RegistryConfig, is_histogram boo
 		} else if lbl.value.len > cfg.max_label_value_bytes {
 			return errors.new_literal(err_invalid_label, .invalid_input, 'label value exceeds max_label_value_bytes')
 		}
-		sorted << Label{
+		scratch[n] = Label{
 			key:   lbl.key
 			value: eff_val
 		}
-		mut j := sorted.len - 1
-		for j > 0 && sorted[j - 1].key > sorted[j].key {
-			tmp := sorted[j - 1]
-			sorted[j - 1] = sorted[j]
-			sorted[j] = tmp
+		mut j := n
+		for j > 0 && scratch[j - 1].key > scratch[j].key {
+			tmp := scratch[j - 1]
+			scratch[j - 1] = scratch[j]
+			scratch[j] = tmp
 			j--
 		}
+		n++
 	}
-	for i := 1; i < sorted.len; i++ {
-		if sorted[i - 1].key == sorted[i].key {
+	for i := 1; i < n; i++ {
+		if scratch[i - 1].key == scratch[i].key {
 			return errors.new_literal(err_duplicate_label, .conflict, 'duplicate label key')
 		}
 	}
-	ok = true
-	return sorted
+	return n
 }
 
-fn labels_match(existing []LabelEntry, sorted []Label) bool {
-	if existing.len != sorted.len {
+fn labels_match_n(existing []LabelEntry, sorted []Label, n int) bool {
+	if existing.len != n {
 		return false
 	}
-	for i := 0; i < sorted.len; i++ {
+	for i := 0; i < n; i++ {
 		if existing[i].key != sorted[i].key || existing[i].value != sorted[i].value {
 			return false
 		}
@@ -465,13 +485,69 @@ fn labels_match(existing []LabelEntry, sorted []Label) bool {
 	return true
 }
 
-fn find_normal_series(series []SeriesData, sorted []Label) int {
-	for i := 0; i < series.len; i++ {
-		if !series[i].overflow_bucket && labels_match(series[i].labels, sorted) {
+fn find_normal_series_n(m &MetricDef, sorted []Label, n int, h u64) int {
+	if m.series_ht.len > 0 {
+		mask := m.series_ht_mask
+		mut pos := int(h & u64(mask))
+		for m.series_ht[pos] != -1 {
+			idx := m.series_ht[pos]
+			sr := m.series[idx]
+			if sr.label_hash == h && labels_match_n(sr.labels, sorted, n) {
+				return idx
+			}
+			pos = (pos + 1) & mask
+		}
+		return -1
+	}
+	for i := 0; i < m.series.len; i++ {
+		sr := m.series[i]
+		if !sr.overflow_bucket && sr.label_hash == h && labels_match_n(sr.labels, sorted, n) {
 			return i
 		}
 	}
 	return -1
+}
+
+fn metric_ht_insert_raw(mut ht []int, mask int, h u64, sidx int) {
+	mut pos := int(h & u64(mask))
+	for ht[pos] != -1 {
+		pos = (pos + 1) & mask
+	}
+	ht[pos] = sidx
+}
+
+fn metric_index_normal_series(mut m MetricDef, sidx int) {
+	if m.series_ht.len == 0 {
+		if m.normal_count < series_hash_threshold {
+			return
+		}
+		init_cap := 32
+		mut new_ht := []int{len: init_cap, init: -1}
+		new_mask := init_cap - 1
+		for i := 0; i < m.series.len; i++ {
+			if !m.series[i].overflow_bucket {
+				metric_ht_insert_raw(mut new_ht, new_mask, m.series[i].label_hash, i)
+			}
+		}
+		m.series_ht = new_ht
+		m.series_ht_mask = new_mask
+		return
+	}
+	if m.normal_count * 2 > m.series_ht.len {
+		new_cap := m.series_ht.len * 2
+		mut new_ht := []int{len: new_cap, init: -1}
+		new_mask := new_cap - 1
+		for i := 0; i < m.series.len; i++ {
+			if !m.series[i].overflow_bucket {
+				metric_ht_insert_raw(mut new_ht, new_mask, m.series[i].label_hash, i)
+			}
+		}
+		unsafe { m.series_ht.free() }
+		m.series_ht = new_ht
+		m.series_ht_mask = new_mask
+		return
+	}
+	metric_ht_insert_raw(mut m.series_ht, m.series_ht_mask, m.series[sidx].label_hash, sidx)
 }
 
 fn clone_str(s string) string {
@@ -481,9 +557,9 @@ fn clone_str(s string) string {
 	return s.clone()
 }
 
-fn clone_label_entries(sorted []Label) []LabelEntry {
-	mut out := []LabelEntry{cap: sorted.len}
-	for i := 0; i < sorted.len; i++ {
+fn clone_label_entries_n(sorted []Label, n int) []LabelEntry {
+	mut out := []LabelEntry{cap: n}
+	for i := 0; i < n; i++ {
 		out << LabelEntry{
 			key:   clone_str(sorted[i].key)
 			value: clone_str(sorted[i].value)
@@ -573,10 +649,16 @@ fn free_registry_state(mut st MeterRegistryState) {
 		if m.series.cap > 0 {
 			unsafe { m.series.free() }
 		}
+		if m.series_ht.cap > 0 {
+			unsafe { m.series_ht.free() }
+		}
 		free_heavy_hitter_state(mut m.hh)
 	}
 	if st.metrics.cap > 0 {
 		unsafe { st.metrics.free() }
+	}
+	if st.scratch_labels.cap > 0 {
+		unsafe { st.scratch_labels.free() }
 	}
 	if st.mtx != unsafe { nil } {
 		st.mtx.destroy()
@@ -589,14 +671,21 @@ fn free_registry_state(mut st MeterRegistryState) {
 // new_registry constructs a validated MeterRegistry with bounded cardinality.
 pub fn new_registry(cfg RegistryConfig) !MeterRegistry {
 	cfg.validate()!
+	scratch := if cfg.max_labels_per_series > 0 {
+		[]Label{len: cfg.max_labels_per_series}
+	} else {
+		[]Label{}
+	}
 	st := &MeterRegistryState{
 		ref_count:              1
 		mtx:                    sync.new_mutex()
+		shards_head:            unsafe { nil }
 		birth_ns:               u64(time.sys_mono_now())
 		closed:                 false
 		alive:                  true
 		cfg:                    cfg
 		metrics:                []MetricDef{cap: cfg.max_metrics}
+		scratch_labels:         scratch
 		total_normal_series:    0
 		total_series:           0
 		cardinality_rejections: 0
@@ -732,9 +821,9 @@ fn validate_handle_locked(st &MeterRegistryState, state_addr u64, birth_ns u64, 
 	}
 }
 
-fn (r MeterRegistry) admit_or_lookup_series_locked(mut st MeterRegistryState, metric_idx int, sorted []Label) !(int, bool) {
+fn admit_or_lookup_series_locked(mut st MeterRegistryState, metric_idx int, sorted []Label, n int, h u64) !(int, bool) {
 	mut m := &st.metrics[metric_idx]
-	existing_idx := find_normal_series(m.series, sorted)
+	existing_idx := find_normal_series_n(m, sorted, n, h)
 	if existing_idx >= 0 {
 		return existing_idx, false
 	}
@@ -761,6 +850,75 @@ fn (r MeterRegistry) admit_or_lookup_series_locked(mut st MeterRegistryState, me
 	return -2, true
 }
 
+// counter_add_locked applies delta to (metric_idx, sorted[0..n], h) under st.mtx,
+// returning (series_idx, is_overflow). Enforces aggregate u64 overflow across all
+// active WorkerMeterShards atomically.
+fn counter_add_locked(mut st MeterRegistryState, metric_idx int, delta u64, sorted []Label, n int, h u64) !(int, bool) {
+	target_idx, is_ov := admit_or_lookup_series_locked(mut st, metric_idx, sorted, n, h)!
+	mut m := &st.metrics[metric_idx]
+	if target_idx >= 0 {
+		if delta > m.series[target_idx].counter_credit_avail {
+			if st.shards_head != unsafe { nil } && !is_ov {
+				lock_all_shards_locked(st)
+				exact_total := peek_series_counter_total_all_locked(st, metric_idx, target_idx)
+				if exact_total > max_u64_val - delta {
+					unlock_all_shards_locked(st)
+					return errors.new_literal(err_overflow, .limit_exceeded, 'counter u64 overflow')
+				}
+				reclaim_counter_credits_needed_all_locked(mut st, metric_idx, target_idx,
+					delta)
+				m.series[target_idx].counter_val += delta
+				m.series[target_idx].counter_credit_avail -= delta
+				st.total_observations++
+				maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, false)
+				unlock_all_shards_locked(st)
+				return target_idx, false
+			}
+			return errors.new_literal(err_overflow, .limit_exceeded, 'counter u64 overflow')
+		}
+		m.series[target_idx].counter_val += delta
+		m.series[target_idx].counter_credit_avail -= delta
+		if is_ov {
+			st.overflow_bucket_hits++
+		}
+		st.total_observations++
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, is_ov)
+		return target_idx, is_ov
+	}
+	if target_idx == -1 {
+		sidx := m.series.len
+		m.series << SeriesData{
+			labels:               clone_label_entries_n(sorted, n)
+			label_hash:           h
+			overflow_bucket:      false
+			counter_val:          delta
+			counter_credit_avail: max_u64_val - delta
+		}
+		m.normal_count++
+		metric_index_normal_series(mut m, sidx)
+		st.total_normal_series++
+		st.total_series++
+		st.total_observations++
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, false)
+		return sidx, false
+	}
+	ov_idx := m.series.len
+	m.overflow_index = ov_idx
+	m.has_overflow = true
+	m.series << SeriesData{
+		labels:               clone_overflow_labels()
+		label_hash:           0
+		overflow_bucket:      true
+		counter_val:          delta
+		counter_credit_avail: max_u64_val - delta
+	}
+	st.total_series++
+	st.overflow_bucket_hits++
+	st.total_observations++
+	maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, true)
+	return ov_idx, true
+}
+
 // counter_add adds delta to the counter series identified by (h, labels).
 pub fn (r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label) ! {
 	if r.state == unsafe { nil } || !r.state.alive {
@@ -775,51 +933,9 @@ pub fn (r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label)
 	if st.closed {
 		return errors.new_literal(err_closed, .closed, 'registry is closed')
 	}
-	sorted := validate_and_sort_labels(labels, st.cfg, false)!
-	defer {
-		if sorted.cap > 0 {
-			unsafe { sorted.free() }
-		}
-	}
-	target_idx, is_ov := r.admit_or_lookup_series_locked(mut st, h.metric_idx, sorted)!
-	mut m := &st.metrics[h.metric_idx]
-	if target_idx >= 0 {
-		cur := m.series[target_idx].counter_val
-		if cur > max_u64_val - delta {
-			return errors.new_literal(err_overflow, .limit_exceeded, 'counter u64 overflow')
-		}
-		m.series[target_idx].counter_val = cur + delta
-		if is_ov {
-			st.overflow_bucket_hits++
-		}
-		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
-		return
-	}
-	if target_idx == -1 {
-		m.series << SeriesData{
-			labels:          clone_label_entries(sorted)
-			overflow_bucket: false
-			counter_val:     delta
-		}
-		m.normal_count++
-		st.total_normal_series++
-		st.total_series++
-		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
-		return
-	}
-	m.overflow_index = m.series.len
-	m.has_overflow = true
-	m.series << SeriesData{
-		labels:          clone_overflow_labels()
-		overflow_bucket: true
-		counter_val:     delta
-	}
-	st.total_series++
-	st.overflow_bucket_hits++
-	st.total_observations++
-	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
+	n := validate_and_sort_labels_into(labels, st.cfg, false, mut st.scratch_labels)!
+	lh := hash_sorted_labels_n(st.scratch_labels, n, st.birth_ns)
+	_, _ = counter_add_locked(mut st, h.metric_idx, delta, st.scratch_labels, n, lh)!
 }
 
 // counter_inc increments the counter series identified by (h, labels) by 1.
@@ -844,13 +960,10 @@ pub fn (r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) ! {
 	if math.is_nan(value) || math.is_inf(value, 0) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'gauge value must be finite')
 	}
-	sorted := validate_and_sort_labels(labels, st.cfg, false)!
-	defer {
-		if sorted.cap > 0 {
-			unsafe { sorted.free() }
-		}
-	}
-	target_idx, is_ov := r.admit_or_lookup_series_locked(mut st, h.metric_idx, sorted)!
+	n := validate_and_sort_labels_into(labels, st.cfg, false, mut st.scratch_labels)!
+	lh := hash_sorted_labels_n(st.scratch_labels, n, st.birth_ns)
+	target_idx, is_ov := admit_or_lookup_series_locked(mut st, h.metric_idx, st.scratch_labels,
+		n, lh)!
 	mut m := &st.metrics[h.metric_idx]
 	if target_idx >= 0 {
 		m.series[target_idx].gauge_val = value
@@ -858,33 +971,37 @@ pub fn (r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) ! {
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, is_ov)
 		return
 	}
 	if target_idx == -1 {
+		sidx := m.series.len
 		m.series << SeriesData{
-			labels:          clone_label_entries(sorted)
+			labels:          clone_label_entries_n(st.scratch_labels, n)
+			label_hash:      lh
 			overflow_bucket: false
 			gauge_val:       value
 		}
 		m.normal_count++
+		metric_index_normal_series(mut m, sidx)
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, false)
 		return
 	}
 	m.overflow_index = m.series.len
 	m.has_overflow = true
 	m.series << SeriesData{
 		labels:          clone_overflow_labels()
+		label_hash:      0
 		overflow_bucket: true
 		gauge_val:       value
 	}
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
-	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
+	maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, true)
 }
 
 // gauge_add adds finite delta to the gauge series identified by (h, labels).
@@ -904,13 +1021,10 @@ pub fn (r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) ! {
 	if math.is_nan(delta) || math.is_inf(delta, 0) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'gauge delta must be finite')
 	}
-	sorted := validate_and_sort_labels(labels, st.cfg, false)!
-	defer {
-		if sorted.cap > 0 {
-			unsafe { sorted.free() }
-		}
-	}
-	target_idx, is_ov := r.admit_or_lookup_series_locked(mut st, h.metric_idx, sorted)!
+	n := validate_and_sort_labels_into(labels, st.cfg, false, mut st.scratch_labels)!
+	lh := hash_sorted_labels_n(st.scratch_labels, n, st.birth_ns)
+	target_idx, is_ov := admit_or_lookup_series_locked(mut st, h.metric_idx, st.scratch_labels,
+		n, lh)!
 	mut m := &st.metrics[h.metric_idx]
 	if target_idx >= 0 {
 		next := m.series[target_idx].gauge_val + delta
@@ -922,33 +1036,161 @@ pub fn (r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) ! {
 			st.overflow_bucket_hits++
 		}
 		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, is_ov)
 		return
 	}
 	if target_idx == -1 {
+		sidx := m.series.len
 		m.series << SeriesData{
-			labels:          clone_label_entries(sorted)
+			labels:          clone_label_entries_n(st.scratch_labels, n)
+			label_hash:      lh
 			overflow_bucket: false
 			gauge_val:       0.0 + delta
 		}
 		m.normal_count++
+		metric_index_normal_series(mut m, sidx)
 		st.total_normal_series++
 		st.total_series++
 		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, false)
 		return
 	}
 	m.overflow_index = m.series.len
 	m.has_overflow = true
 	m.series << SeriesData{
 		labels:          clone_overflow_labels()
+		label_hash:      0
 		overflow_bucket: true
 		gauge_val:       0.0 + delta
 	}
 	st.total_series++
 	st.overflow_bucket_hits++
 	st.total_observations++
-	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
+	maybe_record_heavy_hitter_n(mut m.hh, st.cfg, st.scratch_labels, n, lh, true)
+}
+
+// histogram_observe_locked applies finite value to (metric_idx, sorted[0..n], h)
+// under st.mtx, returning (series_idx, is_overflow). Enforces aggregate u64 count
+// overflow and aggregate f64 sum overflow across all active WorkerMeterShards.
+fn histogram_observe_locked(mut st MeterRegistryState, metric_idx int, value f64, sorted []Label, n int, h u64) !(int, bool) {
+	target_idx, is_ov := admit_or_lookup_series_locked(mut st, metric_idx, sorted, n, h)!
+	mut m := &st.metrics[metric_idx]
+	bin := histogram_bin_index(m.bounds, value)
+	if target_idx >= 0 {
+		mut sr := &m.series[target_idx]
+		mut next_sum := sr.hist_sum + value
+		need_exact := sr.hist_count_credit_avail == 0 || math.is_nan(next_sum)
+			|| math.is_inf(next_sum, 0)
+			|| (sr.hist_sum_leased_mag > 0.0 && math.abs(next_sum) + sr.hist_sum_leased_mag > hist_sum_grant_bound)
+		if need_exact {
+			if st.shards_head != unsafe { nil } && !is_ov {
+				lock_all_shards_locked(st)
+				total_cnt, total_sum := peek_series_hist_total_all_locked(st, metric_idx,
+					target_idx)
+				if total_cnt == max_u64_val {
+					unlock_all_shards_locked(st)
+					return errors.new_literal(err_overflow, .limit_exceeded, 'histogram count overflow')
+				}
+				exact_next := total_sum + value
+				if math.is_nan(exact_next) || math.is_inf(exact_next, 0) {
+					unlock_all_shards_locked(st)
+					return errors.new_literal(err_nan_or_inf, .invalid_input, 'histogram sum overflowed to non-finite')
+				}
+				// Accepted: consolidate shards so sr holds exact sum and zero leased mag.
+				flush_series_hist_all_locked(mut st, metric_idx, target_idx)
+				if sr.hist_count == 0 {
+					sr.hist_min = value
+					sr.hist_max = value
+				} else {
+					if value < sr.hist_min {
+						sr.hist_min = value
+					}
+					if value > sr.hist_max {
+						sr.hist_max = value
+					}
+				}
+				sr.hist_count++
+				sr.hist_count_credit_avail--
+				sr.hist_sum = sr.hist_sum + value
+				sr.hist_buckets[bin]++
+				st.total_observations++
+				maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, false)
+				unlock_all_shards_locked(st)
+				return target_idx, false
+			}
+			if sr.hist_count_credit_avail == 0 || sr.hist_count == max_u64_val {
+				return errors.new_literal(err_overflow, .limit_exceeded, 'histogram count overflow')
+			}
+			if math.is_nan(next_sum) || math.is_inf(next_sum, 0) {
+				return errors.new_literal(err_nan_or_inf, .invalid_input, 'histogram sum overflowed to non-finite')
+			}
+		}
+		if sr.hist_count == 0 {
+			sr.hist_min = value
+			sr.hist_max = value
+		} else {
+			if value < sr.hist_min {
+				sr.hist_min = value
+			}
+			if value > sr.hist_max {
+				sr.hist_max = value
+			}
+		}
+		sr.hist_count++
+		sr.hist_count_credit_avail--
+		sr.hist_sum = next_sum
+		sr.hist_buckets[bin]++
+		if is_ov {
+			st.overflow_bucket_hits++
+		}
+		st.total_observations++
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, is_ov)
+		return target_idx, is_ov
+	}
+	mut buckets := []u64{len: m.bounds.len + 1, init: 0}
+	buckets[bin] = 1
+	if target_idx == -1 {
+		sidx := m.series.len
+		m.series << SeriesData{
+			labels:                  clone_label_entries_n(sorted, n)
+			label_hash:              h
+			overflow_bucket:         false
+			hist_count:              1
+			hist_count_credit_avail: max_u64_val - 1
+			hist_sum:                value
+			hist_sum_leased_mag:     0.0
+			hist_min:                value
+			hist_max:                value
+			hist_buckets:            buckets
+		}
+		m.normal_count++
+		metric_index_normal_series(mut m, sidx)
+		st.total_normal_series++
+		st.total_series++
+		st.total_observations++
+		maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, false)
+		return sidx, false
+	}
+	ov_idx := m.series.len
+	m.overflow_index = ov_idx
+	m.has_overflow = true
+	m.series << SeriesData{
+		labels:                  clone_overflow_labels()
+		label_hash:              0
+		overflow_bucket:         true
+		hist_count:              1
+		hist_count_credit_avail: max_u64_val - 1
+		hist_sum:                value
+		hist_sum_leased_mag:     0.0
+		hist_min:                value
+		hist_max:                value
+		hist_buckets:            buckets
+	}
+	st.total_series++
+	st.overflow_bucket_hits++
+	st.total_observations++
+	maybe_record_heavy_hitter_n(mut m.hh, st.cfg, sorted, n, h, true)
+	return ov_idx, true
 }
 
 // histogram_observe records a finite observation into the histogram series identified by (h, labels).
@@ -968,79 +1210,9 @@ pub fn (r MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels 
 	if math.is_nan(value) || math.is_inf(value, 0) {
 		return errors.new_literal(err_nan_or_inf, .invalid_input, 'histogram observation must be finite')
 	}
-	sorted := validate_and_sort_labels(labels, st.cfg, true)!
-	defer {
-		if sorted.cap > 0 {
-			unsafe { sorted.free() }
-		}
-	}
-	target_idx, is_ov := r.admit_or_lookup_series_locked(mut st, h.metric_idx, sorted)!
-	mut m := &st.metrics[h.metric_idx]
-	bin := histogram_bin_index(m.bounds, value)
-	if target_idx >= 0 {
-		mut sr := &m.series[target_idx]
-		if sr.hist_count == max_u64_val {
-			return errors.new_literal(err_overflow, .limit_exceeded, 'histogram count overflow')
-		}
-		next_sum := sr.hist_sum + value
-		if math.is_nan(next_sum) || math.is_inf(next_sum, 0) {
-			return errors.new_literal(err_nan_or_inf, .invalid_input, 'histogram sum overflowed to non-finite')
-		}
-		if sr.hist_count == 0 {
-			sr.hist_min = value
-			sr.hist_max = value
-		} else {
-			if value < sr.hist_min {
-				sr.hist_min = value
-			}
-			if value > sr.hist_max {
-				sr.hist_max = value
-			}
-		}
-		sr.hist_count++
-		sr.hist_sum = next_sum
-		sr.hist_buckets[bin]++
-		if is_ov {
-			st.overflow_bucket_hits++
-		}
-		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, is_ov, st.birth_ns)
-		return
-	}
-	mut buckets := []u64{len: m.bounds.len + 1, init: 0}
-	buckets[bin] = 1
-	if target_idx == -1 {
-		m.series << SeriesData{
-			labels:          clone_label_entries(sorted)
-			overflow_bucket: false
-			hist_count:      1
-			hist_sum:        value
-			hist_min:        value
-			hist_max:        value
-			hist_buckets:    buckets
-		}
-		m.normal_count++
-		st.total_normal_series++
-		st.total_series++
-		st.total_observations++
-		maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, false, st.birth_ns)
-		return
-	}
-	m.overflow_index = m.series.len
-	m.has_overflow = true
-	m.series << SeriesData{
-		labels:          clone_overflow_labels()
-		overflow_bucket: true
-		hist_count:      1
-		hist_sum:        value
-		hist_min:        value
-		hist_max:        value
-		hist_buckets:    buckets
-	}
-	st.total_series++
-	st.overflow_bucket_hits++
-	st.total_observations++
-	maybe_record_heavy_hitter(mut m.hh, st.cfg, sorted, true, st.birth_ns)
+	n := validate_and_sort_labels_into(labels, st.cfg, true, mut st.scratch_labels)!
+	lh := hash_sorted_labels_n(st.scratch_labels, n, st.birth_ns)
+	_, _ = histogram_observe_locked(mut st, h.metric_idx, value, st.scratch_labels, n, lh)!
 }
 
 fn clone_series_snapshot(sr SeriesData) SeriesSnapshot {
@@ -1068,6 +1240,96 @@ fn clone_series_snapshot(sr SeriesData) SeriesSnapshot {
 	}
 }
 
+struct MergedSeries {
+mut:
+	counter_val  u64
+	gauge_val    f64
+	hist_count   u64
+	hist_sum     f64
+	hist_min     f64
+	hist_max     f64
+	hist_buckets []u64
+}
+
+fn series_order_sift_down(series []SeriesData, mut order []int, start int, limit int) {
+	mut idx := start
+	for {
+		left := 2 * idx + 1
+		if left >= limit {
+			break
+		}
+		mut largest := left
+		right := left + 1
+		if right < limit
+			&& compare_label_tuples(series[order[right]].labels, series[order[left]].labels) > 0 {
+			largest = right
+		}
+		if compare_label_tuples(series[order[largest]].labels, series[order[idx]].labels) > 0 {
+			tmp := order[idx]
+			order[idx] = order[largest]
+			order[largest] = tmp
+			idx = largest
+		} else {
+			break
+		}
+	}
+}
+
+fn sort_series_order(series []SeriesData, mut order []int) {
+	n := order.len
+	if n < 2 {
+		return
+	}
+	for i := n / 2 - 1; i >= 0; i-- {
+		series_order_sift_down(series, mut order, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		tmp := order[0]
+		order[0] = order[end]
+		order[end] = tmp
+		series_order_sift_down(series, mut order, 0, end)
+	}
+}
+
+fn metric_order_sift_down(metrics []MetricDef, mut order []int, start int, limit int) {
+	mut idx := start
+	for {
+		left := 2 * idx + 1
+		if left >= limit {
+			break
+		}
+		mut largest := left
+		right := left + 1
+		if right < limit && metrics[order[right]].name > metrics[order[left]].name {
+			largest = right
+		}
+		if metrics[order[largest]].name > metrics[order[idx]].name {
+			tmp := order[idx]
+			order[idx] = order[largest]
+			order[largest] = tmp
+			idx = largest
+		} else {
+			break
+		}
+	}
+}
+
+fn sort_metric_order(metrics []MetricDef, mut order []int) {
+	n := order.len
+	if n < 2 {
+		return
+	}
+	for i := n / 2 - 1; i >= 0; i-- {
+		metric_order_sift_down(metrics, mut order, i, n)
+	}
+	for end := n - 1; end > 0; end-- {
+		tmp := order[0]
+		order[0] = order[end]
+		order[end] = tmp
+		metric_order_sift_down(metrics, mut order, 0, end)
+	}
+}
+
 // snapshot returns an owned, deterministically sorted MeterSnapshot (readable even after close()).
 pub fn (r MeterRegistry) snapshot() !MeterSnapshot {
 	if r.state == unsafe { nil } || !r.state.alive {
@@ -1086,32 +1348,106 @@ pub fn (r MeterRegistry) snapshot() !MeterSnapshot {
 	}
 	for i := 0; i < st.metrics.len; i++ {
 		m_order << i
-		mut j := m_order.len - 1
-		for j > 0 && st.metrics[m_order[j - 1]].name > st.metrics[m_order[j]].name {
-			tmp := m_order[j - 1]
-			m_order[j - 1] = m_order[j]
-			m_order[j] = tmp
-			j--
+	}
+	sort_metric_order(st.metrics, mut m_order)
+
+	if st.shards_head == unsafe { nil } {
+		mut metrics_out := []MetricSnapshot{cap: st.metrics.len}
+		for mi := 0; mi < m_order.len; mi++ {
+			m := st.metrics[m_order[mi]]
+			mut s_order := []int{cap: m.series.len}
+			for si := 0; si < m.series.len; si++ {
+				s_order << si
+			}
+			sort_series_order(m.series, mut s_order)
+			mut series_out := []SeriesSnapshot{cap: m.series.len}
+			for si := 0; si < s_order.len; si++ {
+				series_out << clone_series_snapshot(m.series[s_order[si]])
+			}
+			if s_order.cap > 0 {
+				unsafe { s_order.free() }
+			}
+			mut bounds_out := []f64{cap: m.bounds.len}
+			for bi := 0; bi < m.bounds.len; bi++ {
+				bounds_out << m.bounds[bi]
+			}
+			metrics_out << MetricSnapshot{
+				name:        clone_str(m.name)
+				unit:        clone_str(m.unit)
+				description: clone_str(m.description)
+				kind:        m.kind
+				bounds:      bounds_out
+				series:      series_out
+			}
+		}
+		return MeterSnapshot{
+			metrics: metrics_out
 		}
 	}
+
+	// Merge live un-flushed shard deltas into a flat working array under strict
+	// st.mtx -> shard.mtx lock order without mutating active shard leases.
+	mut metric_offsets := []int{cap: st.metrics.len}
+	mut total_series_slots := 0
+	for mi := 0; mi < st.metrics.len; mi++ {
+		metric_offsets << total_series_slots
+		total_series_slots += st.metrics[mi].series.len
+	}
+	mut merged := []MergedSeries{cap: total_series_slots}
+	for mi := 0; mi < st.metrics.len; mi++ {
+		m := st.metrics[mi]
+		for si := 0; si < m.series.len; si++ {
+			sr := m.series[si]
+			mut buckets := []u64{cap: sr.hist_buckets.len}
+			for bi := 0; bi < sr.hist_buckets.len; bi++ {
+				buckets << sr.hist_buckets[bi]
+			}
+			merged << MergedSeries{
+				counter_val:  sr.counter_val
+				gauge_val:    sr.gauge_val
+				hist_count:   sr.hist_count
+				hist_sum:     sr.hist_sum
+				hist_min:     sr.hist_min
+				hist_max:     sr.hist_max
+				hist_buckets: buckets
+			}
+		}
+	}
+	merge_active_shards_into_snapshot_locked(st, metric_offsets, mut merged)
+
 	mut metrics_out := []MetricSnapshot{cap: st.metrics.len}
 	for mi := 0; mi < m_order.len; mi++ {
-		m := st.metrics[m_order[mi]]
+		orig_mi := m_order[mi]
+		m := st.metrics[orig_mi]
+		base_off := metric_offsets[orig_mi]
 		mut s_order := []int{cap: m.series.len}
 		for si := 0; si < m.series.len; si++ {
 			s_order << si
-			mut j := s_order.len - 1
-			for j > 0
-				&& compare_label_tuples(m.series[s_order[j - 1]].labels, m.series[s_order[j]].labels) > 0 {
-				tmp := s_order[j - 1]
-				s_order[j - 1] = s_order[j]
-				s_order[j] = tmp
-				j--
-			}
 		}
+		sort_series_order(m.series, mut s_order)
 		mut series_out := []SeriesSnapshot{cap: m.series.len}
 		for si := 0; si < s_order.len; si++ {
-			series_out << clone_series_snapshot(m.series[s_order[si]])
+			orig_si := s_order[si]
+			sr := m.series[orig_si]
+			ms := merged[base_off + orig_si]
+			mut lbls := []LabelEntry{cap: sr.labels.len}
+			for li := 0; li < sr.labels.len; li++ {
+				lbls << LabelEntry{
+					key:   clone_str(sr.labels[li].key)
+					value: clone_str(sr.labels[li].value)
+				}
+			}
+			series_out << SeriesSnapshot{
+				labels:          lbls
+				overflow_bucket: sr.overflow_bucket
+				counter_val:     ms.counter_val
+				gauge_val:       ms.gauge_val
+				hist_count:      ms.hist_count
+				hist_sum:        ms.hist_sum
+				hist_min:        ms.hist_min
+				hist_max:        ms.hist_max
+				hist_buckets:    ms.hist_buckets
+			}
 		}
 		if s_order.cap > 0 {
 			unsafe { s_order.free() }
@@ -1129,6 +1465,12 @@ pub fn (r MeterRegistry) snapshot() !MeterSnapshot {
 			series:      series_out
 		}
 	}
+	if metric_offsets.cap > 0 {
+		unsafe { metric_offsets.free() }
+	}
+	if merged.cap > 0 {
+		unsafe { (&array(&merged)).free() }
+	}
 	return MeterSnapshot{
 		metrics: metrics_out
 	}
@@ -1144,12 +1486,16 @@ pub fn (r MeterRegistry) stats() RegistryStats {
 	defer {
 		st.mtx.unlock()
 	}
+	mut total_obs := st.total_observations
+	if st.shards_head != unsafe { nil } {
+		total_obs += sum_active_shard_observations_locked(st)
+	}
 	return RegistryStats{
 		metric_count:           st.metrics.len
 		total_series:           st.total_series
 		cardinality_rejections: st.cardinality_rejections
 		overflow_bucket_hits:   st.overflow_bucket_hits
-		total_observations:     st.total_observations
+		total_observations:     total_obs
 	}
 }
 
@@ -1173,7 +1519,14 @@ pub fn (mut r MeterRegistry) close() {
 	}
 	mut st := r.state
 	st.mtx.lock()
-	st.closed = true
+	if !st.closed {
+		st.closed = true
+		if st.shards_head != unsafe { nil } {
+			close_and_flush_all_shards_locked(mut st)
+		} else {
+			stdatomic.store_i64(&st.closed_flag, 1)
+		}
+	}
 	st.mtx.unlock()
 }
 

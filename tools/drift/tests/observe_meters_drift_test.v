@@ -818,6 +818,308 @@ fn run_meters_case(mut ctx drift_v.DriftContext, case_id string) ! {
 			int_tert = i64(mh.dropped_byte_budget)
 			bool_out = mh.total_key_bytes <= max_tot && mh.total_key_bytes == 22 && exact_sum == 4
 		}
+		'meters_shard_merge_parity' {
+			v1 := u64(ctx.when_int(case_id, 'int_input')!)
+			v2 := u64(ctx.when_int(case_id, 'int_arg')!)
+			samples_any := ctx.when_any(case_id, 'samples')!
+			samples_arr := samples_any.as_array()
+			mut reg := make_meters_registry(red_ref, 4, 8, 16, .reject)!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('sh_req', '1', 'requests')!
+			mut bounds := [10.0, 50.0, 100.0]
+			defer {
+				unsafe { bounds.free() }
+			}
+			h := reg.register_histogram('sh_lat', 'ms', 'latency', bounds)!
+			mut s1 := reg.new_worker_shard()!
+			mut s2 := reg.new_worker_shard()!
+			defer {
+				s1.destroy()
+				s2.destroy()
+			}
+			mut l1 := [meters.Label{
+				key:   'a'
+				value: '1'
+			}, meters.Label{
+				key:   'b'
+				value: '2'
+			}]
+			mut l2 := [meters.Label{
+				key:   'b'
+				value: '2'
+			}, meters.Label{
+				key:   'a'
+				value: '1'
+			}]
+			defer {
+				unsafe {
+					l1.free()
+					l2.free()
+				}
+			}
+			s1.counter_add(c, v1, l1)!
+			s2.counter_add(c, v2, l2)!
+			for idx := 0; idx < samples_arr.len; idx++ {
+				if (idx & 1) == 0 {
+					s1.histogram_observe(h, samples_arr[idx].f64(), l1)!
+				} else {
+					s2.histogram_observe(h, samples_arr[idx].f64(), l2)!
+				}
+			}
+			// Live snapshot before flush/close must reflect merged shard state.
+			mut snap_live := reg.snapshot()!
+			defer {
+				snap_live.destroy()
+			}
+			// Sorted alphabetically: sh_lat (0), sh_req (1).
+			hs := snap_live.metrics[0].series[0]
+			cs := snap_live.metrics[1].series[0]
+			int_out = i64(cs.counter_val)
+			int_sec = i64(hs.hist_count)
+			int_tert = i64(reg.stats().total_observations)
+			items = []json2.Any{cap: hs.hist_buckets.len}
+			for b in hs.hist_buckets {
+				items << json2.Any(i64(b))
+			}
+			s1.flush()!
+			reg.close()
+			mut snap_closed := reg.snapshot()!
+			defer {
+				snap_closed.destroy()
+			}
+			ch_hs := snap_closed.metrics[0].series[0]
+			mut buckets_match := ch_hs.hist_buckets.len == hs.hist_buckets.len
+			for bi := 0; bi < hs.hist_buckets.len && buckets_match; bi++ {
+				if ch_hs.hist_buckets[bi] != hs.hist_buckets[bi] {
+					buckets_match = false
+				}
+			}
+			bool_out = snap_closed.metrics[1].series[0].counter_val == cs.counter_val
+				&& ch_hs.hist_count == hs.hist_count && ch_hs.hist_sum == hs.hist_sum
+				&& ch_hs.hist_min == hs.hist_min && ch_hs.hist_max == hs.hist_max && buckets_match
+				&& i64(reg.stats().total_observations) == int_tert
+		}
+		'meters_shard_cardinality_caps' {
+			lim := int(ctx.when_int(case_id, 'int_limit')!)
+			total_obs := int(ctx.when_int(case_id, 'int_input')!)
+			// 1) .overflow_bucket with max_metrics = 1, max_series_per_metric = lim, max_total_series = lim.
+			mut ov_reg := make_meters_registry(red_ref, 1, lim, lim, .overflow_bucket)!
+			defer {
+				ov_reg.destroy()
+			}
+			oc := ov_reg.register_counter('ov_sh', '1', '')!
+			mut os1 := ov_reg.new_worker_shard()!
+			mut os2 := ov_reg.new_worker_shard()!
+			defer {
+				os1.destroy()
+				os2.destroy()
+			}
+			mut vals := ['v0', 'v1', 'v2', 'v3', 'v4', 'v5', 'v6', 'v7']
+			defer {
+				unsafe { (&array(&vals)).free() }
+			}
+			for i := 0; i < total_obs; i++ {
+				mut l := [meters.Label{
+					key:   'k'
+					value: vals[i % vals.len]
+				}]
+				if (i & 1) == 0 {
+					os1.counter_inc(oc, l)!
+				} else {
+					os2.counter_inc(oc, l)!
+				}
+				unsafe { l.free() }
+			}
+			mut ov_snap := ov_reg.snapshot()!
+			defer {
+				ov_snap.destroy()
+			}
+			mut ov_sum := u64(0)
+			for sr in ov_snap.metrics[0].series {
+				ov_sum += sr.counter_val
+			}
+
+			// 2) .reject policy strictly enforces cap via shards.
+			mut rej_reg := make_meters_registry(red_ref, 1, lim, lim, .reject)!
+			defer {
+				rej_reg.destroy()
+			}
+			rc := rej_reg.register_counter('rej_sh', '1', '')!
+			mut rs1 := rej_reg.new_worker_shard()!
+			defer {
+				rs1.destroy()
+			}
+			for i := 0; i < lim; i++ {
+				mut l := [meters.Label{
+					key:   'k'
+					value: vals[i]
+				}]
+				rs1.counter_inc(rc, l)!
+				unsafe { l.free() }
+			}
+			mut l_extra := [meters.Label{
+				key:   'k'
+				value: vals[lim]
+			}]
+			defer {
+				unsafe { l_extra.free() }
+			}
+			mut rej_40209 := false
+			if _ := rs1.counter_inc(rc, l_extra) {
+				rej_40209 = false
+			} else {
+				rej_40209 = errors.code_of(err) == meters.err_cardinality_exceeded
+				errors.destroy_error(err)
+			}
+			int_out = i64(ov_reg.stats().total_series)
+			int_sec = i64(ov_sum)
+			int_tert = i64(rej_reg.stats().cardinality_rejections)
+			bool_out = rej_40209 && rej_reg.stats().total_series == lim
+		}
+		'meters_shard_u64_overflow' {
+			mut reg := make_meters_registry(red_ref, 2, 4, 8, .reject)!
+			defer {
+				reg.destroy()
+			}
+			c := reg.register_counter('sh_ov', '1', '')!
+			mut s1 := reg.new_worker_shard()!
+			mut s2 := reg.new_worker_shard()!
+			defer {
+				s1.destroy()
+				s2.destroy()
+			}
+			max_u := ~u64(0)
+			// Establish shards with leases, drive aggregate to max_u - 4 via non-wrapping shard deltas.
+			s1.counter_add(c, 1, []meters.Label{})!
+			s2.counter_add(c, 1, []meters.Label{})!
+			s1.counter_add(c, max_u - 12, []meters.Label{})!
+			s1.counter_add(c, 6, []meters.Label{})!
+			if _ := s2.counter_add(c, 5, []meters.Label{}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut snap := reg.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			bool_out = snap.metrics[0].series[0].counter_val == max_u - 4
+		}
+		'meters_shard_hist_sum_inf' {
+			mut reg := make_meters_registry(red_ref, 2, 4, 8, .reject)!
+			defer {
+				reg.destroy()
+			}
+			mut bounds := [10.0, 100.0]
+			defer {
+				unsafe { bounds.free() }
+			}
+			h := reg.register_histogram('sh_hinf', '1', '', bounds)!
+			mut s1 := reg.new_worker_shard()!
+			mut s2 := reg.new_worker_shard()!
+			defer {
+				s1.destroy()
+				s2.destroy()
+			}
+			s1.histogram_observe(h, 1.0e308, []meters.Label{})!
+			if _ := s2.histogram_observe(h, 1.0e308, []meters.Label{}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut snap := reg.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			int_out = i64(snap.metrics[0].series[0].hist_count)
+			bool_out = snap.metrics[0].series[0].hist_sum == 1.0e308
+		}
+		'meters_shard_cross_registry' {
+			mut reg1 := make_meters_registry(red_ref, 2, 4, 8, .reject)!
+			mut reg2 := make_meters_registry(red_ref, 2, 4, 8, .reject)!
+			defer {
+				reg1.destroy()
+				reg2.destroy()
+			}
+			c1 := reg1.register_counter('fc1', '1', '')!
+			c2 := reg2.register_counter('fc2', '1', '')!
+			mut s1 := reg1.new_worker_shard()!
+			defer {
+				s1.destroy()
+			}
+			// Also verify zero-value shard fails with 40202.
+			mut zero_40202 := false
+			z := meters.WorkerMeterShard{}
+			if _ := z.counter_inc(c1, []meters.Label{}) {
+				zero_40202 = false
+			} else {
+				zero_40202 = errors.code_of(err) == meters.err_uninitialized
+				errors.destroy_error(err)
+			}
+			if _ := s1.counter_inc(c2, []meters.Label{}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			bool_out = zero_40202 && reg1.stats().total_observations == 0
+				&& reg2.stats().total_observations == 0
+		}
+		'meters_shard_closed' {
+			mut reg1 := make_meters_registry(red_ref, 2, 4, 8, .reject)!
+			defer {
+				reg1.destroy()
+			}
+			c1 := reg1.register_counter('fc1', '1', '')!
+			mut s1 := reg1.new_worker_shard()!
+			defer {
+				s1.destroy()
+			}
+			s1.counter_add(c1, 9, []meters.Label{})!
+			reg1.close()
+
+			mut closed_aux_ok := true
+			if _ := reg1.new_worker_shard() {
+				closed_aux_ok = false
+			} else {
+				if errors.code_of(err) != meters.err_closed {
+					closed_aux_ok = false
+				}
+				errors.destroy_error(err)
+			}
+			if _ := s1.flush() {
+				closed_aux_ok = false
+			} else {
+				if errors.code_of(err) != meters.err_closed {
+					closed_aux_ok = false
+				}
+				errors.destroy_error(err)
+			}
+			if _ := s1.counter_inc(c1, []meters.Label{}) {
+				ok = true
+			} else {
+				ok = false
+				err_code = '${errors.code_of(err)}'
+				category = errors.code_name(errors.category_of(err))
+				errors.destroy_error(err)
+			}
+			mut snap := reg1.snapshot()!
+			defer {
+				snap.destroy()
+			}
+			bool_out = closed_aux_ok
+			bool_sec = snap.metrics.len == 1 && snap.metrics[0].series[0].counter_val == 9
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -868,6 +1170,12 @@ fn test_observe_meters_contract() ! {
 		'heavy-hitters-overflow-only-tracks-redacted-top-keys-without-altering-overflow-bucket',
 		'heavy-hitters-all-accepted-bounds-and-rejected-isolation',
 		'heavy-hitters-key-byte-caps-enforced-with-visible-drops',
+		'worker-shard-counter-and-histogram-merge-parity',
+		'worker-shard-cardinality-caps-and-overflow-conserved',
+		'worker-shard-aggregate-u64-overflow-rejected-atomically',
+		'worker-shard-aggregate-hist-sum-inf-rejected-atomically',
+		'worker-shard-cross-registry-handle-rejected',
+		'worker-shard-closed-fails-closed',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observe-meters'

@@ -9,7 +9,7 @@ import base.errors
 import math
 import sync
 
-pub const version = '0.2.0'
+pub const version = '0.3.0'
 pub const trace_id_bytes = 16
 pub const span_id_bytes = 8
 pub const traceparent_v00_len = 55
@@ -802,76 +802,83 @@ pub fn (r IdGeneratorRef) next_span_id() !SpanId {
 
 // is_valid_utf8 validates s as strict RFC 3629 UTF-8.
 pub fn is_valid_utf8(s string) bool {
-	mut i := 0
-	for i < s.len {
-		b0 := s[i]
-		if b0 <= 0x7f {
-			i++
-			continue
-		}
-		if b0 >= 0xc2 && b0 <= 0xdf {
-			if i + 1 >= s.len {
-				return false
+	if s == '' {
+		return true
+	}
+	slen := s.len
+	unsafe {
+		p := s.str
+		mut i := 0
+		for i < slen {
+			b0 := p[i]
+			if b0 <= 0x7f {
+				i++
+				continue
 			}
-			b1 := s[i + 1]
-			if b1 < 0x80 || b1 > 0xbf {
-				return false
-			}
-			i += 2
-			continue
-		}
-		if b0 >= 0xe0 && b0 <= 0xef {
-			if s.len - i <= 2 {
-				return false
-			}
-			b1 := s[i + 1]
-			b2 := s[i + 2]
-			if b2 < 0x80 || b2 > 0xbf {
-				return false
-			}
-			if b0 == 0xe0 {
-				if b1 < 0xa0 || b1 > 0xbf {
+			if b0 >= 0xc2 && b0 <= 0xdf {
+				if i + 1 >= slen {
 					return false
 				}
-			} else if b0 == 0xed {
-				if b1 < 0x80 || b1 > 0x9f {
-					return false
-				}
-			} else {
+				b1 := p[i + 1]
 				if b1 < 0x80 || b1 > 0xbf {
 					return false
 				}
+				i += 2
+				continue
 			}
-			i += 3
-			continue
+			if b0 >= 0xe0 && b0 <= 0xef {
+				if slen - i <= 2 {
+					return false
+				}
+				b1 := p[i + 1]
+				b2 := p[i + 2]
+				if b2 < 0x80 || b2 > 0xbf {
+					return false
+				}
+				if b0 == 0xe0 {
+					if b1 < 0xa0 || b1 > 0xbf {
+						return false
+					}
+				} else if b0 == 0xed {
+					if b1 < 0x80 || b1 > 0x9f {
+						return false
+					}
+				} else {
+					if b1 < 0x80 || b1 > 0xbf {
+						return false
+					}
+				}
+				i += 3
+				continue
+			}
+			if b0 >= 0xf0 && b0 <= 0xf4 {
+				if slen - i <= 3 {
+					return false
+				}
+				b1 := p[i + 1]
+				b2 := p[i + 2]
+				b3 := p[i + 3]
+				if b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf {
+					return false
+				}
+				if b0 == 0xf0 {
+					if b1 < 0x90 || b1 > 0xbf {
+						return false
+					}
+				} else if b0 == 0xf4 {
+					if b1 < 0x80 || b1 > 0x8f {
+						return false
+					}
+				} else {
+					if b1 < 0x80 || b1 > 0xbf {
+						return false
+					}
+				}
+				i += 4
+				continue
+			}
+			return false
 		}
-		if b0 >= 0xf0 && b0 <= 0xf4 {
-			if s.len - i <= 3 {
-				return false
-			}
-			b1 := s[i + 1]
-			b2 := s[i + 2]
-			b3 := s[i + 3]
-			if b2 < 0x80 || b2 > 0xbf || b3 < 0x80 || b3 > 0xbf {
-				return false
-			}
-			if b0 == 0xf0 {
-				if b1 < 0x90 || b1 > 0xbf {
-					return false
-				}
-			} else if b0 == 0xf4 {
-				if b1 < 0x80 || b1 > 0x8f {
-					return false
-				}
-			} else {
-				if b1 < 0x80 || b1 > 0xbf {
-					return false
-				}
-			}
-			i += 4
-			continue
-		}
-		return false
 	}
 	return true
 }
@@ -923,15 +930,29 @@ pub fn truncate_utf8_len(s string, max_bytes int) int {
 }
 
 fn has_control_bytes(s string) bool {
-	for i := 0; i < s.len; i++ {
-		b := s[i]
-		if b < 0x20 || b == 0x7f {
-			return true
+	if s == '' {
+		return false
+	}
+	slen := s.len
+	unsafe {
+		p := s.str
+		for i := 0; i < slen; i++ {
+			b := p[i]
+			if b < 0x20 || b == 0x7f {
+				return true
+			}
 		}
 	}
 	return false
 }
 
+const ac_flag_key = u8(1)
+const ac_flag_sub = u8(2)
+const ac_pattern_threshold = 8
+const max_ac_dense_cells = i64(8_000_000)
+const max_ac_nodes = 16_000_000
+
+@[inline]
 fn ascii_lower(b u8) u8 {
 	if b >= `A` && b <= `Z` {
 		return b + 32
@@ -939,26 +960,490 @@ fn ascii_lower(b u8) u8 {
 	return b
 }
 
-fn ascii_eq_ci_at(haystack string, pos int, needle string) bool {
-	if pos < 0 || pos + needle.len > haystack.len {
-		return false
-	}
-	for j := 0; j < needle.len; j++ {
-		if ascii_lower(haystack[pos + j]) != ascii_lower(needle[j]) {
-			return false
-		}
-	}
-	return true
+@[inline]
+fn is_kv_ws(b u8) bool {
+	return b == ` ` || b == `\t` || b == `\r` || b == `\n`
 }
 
 fn contains_ascii_ci(haystack string, needle string) bool {
 	if needle == '' || needle.len > haystack.len {
 		return false
 	}
-	limit := haystack.len - needle.len
-	for i := 0; i <= limit; i++ {
-		if ascii_eq_ci_at(haystack, i, needle) {
+	nlen := needle.len
+	limit := haystack.len - nlen
+	unsafe {
+		hp := haystack.str
+		np := needle.str
+		first := ascii_lower(np[0])
+		for i := 0; i <= limit; i++ {
+			if ascii_lower(hp[i]) == first {
+				mut matched := true
+				for j := 1; j < nlen; j++ {
+					if ascii_lower(hp[i + j]) != ascii_lower(np[j]) {
+						matched = false
+						break
+					}
+				}
+				if matched {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+fn has_kv_pattern_linear(text string, pat string) bool {
+	if pat == '' || pat.len >= text.len {
+		return false
+	}
+	plen := pat.len
+	tlen := text.len
+	limit := tlen - plen - 1
+	mut fail_ws_end := -1
+	unsafe {
+		tp := text.str
+		pp := pat.str
+		first := ascii_lower(pp[0])
+		for i := 0; i <= limit; i++ {
+			if ascii_lower(tp[i]) != first {
+				continue
+			}
+			mut matched := true
+			for j := 1; j < plen; j++ {
+				if ascii_lower(tp[i + j]) != ascii_lower(pp[j]) {
+					matched = false
+					break
+				}
+			}
+			if !matched {
+				continue
+			}
+			mut pos := i + plen
+			if pos < tlen && (tp[pos] == `"` || tp[pos] == `'`) {
+				pos++
+			}
+			if pos < fail_ws_end {
+				continue
+			}
+			for pos < tlen && is_kv_ws(tp[pos]) {
+				pos++
+			}
+			if pos < tlen && (tp[pos] == `=` || tp[pos] == `:`) {
+				return true
+			}
+			fail_ws_end = pos
+		}
+	}
+	return false
+}
+
+// AcAutomaton is an immutable, flat-array alphabet-compressed Aho-Corasick
+// automaton (zero fixed-size [N]T fields to avoid V 0.5.3 -gc none memdup).
+struct AcAutomaton {
+mut:
+	byte_to_class []u8
+	num_classes   int
+	num_states    int
+	dense         bool
+	trans         []i32
+	edge_start    []i32
+	edge_cls      []u8
+	edge_to       []i32
+	fail          []i32
+	out_flags     []u8
+}
+
+fn (mut ac AcAutomaton) destroy() {
+	if ac.byte_to_class.cap > 0 {
+		unsafe { ac.byte_to_class.free() }
+	}
+	if ac.trans.cap > 0 {
+		unsafe { ac.trans.free() }
+	}
+	if ac.edge_start.cap > 0 {
+		unsafe { ac.edge_start.free() }
+	}
+	if ac.edge_cls.cap > 0 {
+		unsafe { ac.edge_cls.free() }
+	}
+	if ac.edge_to.cap > 0 {
+		unsafe { ac.edge_to.free() }
+	}
+	if ac.fail.cap > 0 {
+		unsafe { ac.fail.free() }
+	}
+	if ac.out_flags.cap > 0 {
+		unsafe { ac.out_flags.free() }
+	}
+	ac = AcAutomaton{}
+}
+
+fn ac_csr_find(starts []i32, clss []u8, tos []i32, u i32, c u8) i32 {
+	mut lo := int(starts[u])
+	mut hi := int(starts[u + 1]) - 1
+	for lo <= hi {
+		mid := lo + ((hi - lo) >> 1)
+		mc := clss[mid]
+		if mc == c {
+			return tos[mid]
+		}
+		if mc < c {
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return -1
+}
+
+fn ac_step_sparse(ac &AcAutomaton, state i32, cls u8) i32 {
+	if cls == 0 {
+		return 0
+	}
+	mut s := state
+	for s != 0 {
+		nxt := ac_csr_find(ac.edge_start, ac.edge_cls, ac.edge_to, s, cls)
+		if nxt != -1 {
+			return nxt
+		}
+		s = ac.fail[s]
+	}
+	nxt0 := ac_csr_find(ac.edge_start, ac.edge_cls, ac.edge_to, 0, cls)
+	if nxt0 != -1 {
+		return nxt0
+	}
+	return 0
+}
+
+fn ac_build_with_limit(keys []string, subs []string, dense_cell_limit i64) (AcAutomaton, bool) {
+	mut max_nodes := 1
+	for pat in keys {
+		if pat.len > max_ac_nodes - max_nodes {
+			return AcAutomaton{}, false
+		}
+		max_nodes += pat.len
+	}
+	for pat in subs {
+		if pat.len > max_ac_nodes - max_nodes {
+			return AcAutomaton{}, false
+		}
+		max_nodes += pat.len
+	}
+
+	mut byte_to_class := []u8{len: 256, init: 0}
+	mut next_cls := 1
+	for pass := 0; pass < 2; pass++ {
+		pats := if pass == 0 { keys } else { subs }
+		for pat in pats {
+			for i := 0; i < pat.len; i++ {
+				b := ascii_lower(pat[i])
+				if byte_to_class[b] == 0 {
+					byte_to_class[b] = u8(next_cls)
+					if b >= `a` && b <= `z` {
+						byte_to_class[b - 32] = u8(next_cls)
+					}
+					next_cls++
+				}
+			}
+		}
+	}
+	num_classes := next_cls
+
+	mut first_edge := []i32{len: max_nodes, init: -1}
+	mut edge_next := []i32{cap: max_nodes}
+	mut edge_cls := []u8{cap: max_nodes}
+	mut edge_to := []i32{cap: max_nodes}
+	mut out_flags := []u8{cap: max_nodes}
+	out_flags << u8(0)
+	mut num_states := 1
+	defer {
+		unsafe {
+			first_edge.free()
+			edge_next.free()
+			edge_cls.free()
+			edge_to.free()
+		}
+	}
+
+	for pass := 0; pass < 2; pass++ {
+		pats := if pass == 0 { keys } else { subs }
+		flag := if pass == 0 { ac_flag_key } else { ac_flag_sub }
+		for pat in pats {
+			mut u := i32(0)
+			for i := 0; i < pat.len; i++ {
+				cls := byte_to_class[pat[i]]
+				mut e := first_edge[u]
+				mut found := i32(-1)
+				for e != -1 {
+					if edge_cls[e] == cls {
+						found = edge_to[e]
+						break
+					}
+					e = edge_next[e]
+				}
+				if found != -1 {
+					u = found
+				} else {
+					v := i32(num_states)
+					num_states++
+					out_flags << u8(0)
+					ei := i32(edge_to.len)
+					edge_cls << cls
+					edge_to << v
+					edge_next << first_edge[u]
+					first_edge[u] = ei
+					u = v
+				}
+			}
+			out_flags[u] |= flag
+		}
+	}
+
+	mut queue := []i32{len: num_states, init: 0}
+	defer {
+		unsafe { queue.free() }
+	}
+
+	cells := i64(num_states) * i64(num_classes)
+	if cells <= dense_cell_limit {
+		mut trans := []i32{len: int(cells), init: 0}
+		mut fail := []i32{len: num_states, init: 0}
+		defer {
+			unsafe { fail.free() }
+		}
+		mut qh := 0
+		mut qt := 0
+		mut re := first_edge[0]
+		for re != -1 {
+			v := edge_to[re]
+			c := int(edge_cls[re])
+			trans[c] = v
+			fail[v] = 0
+			queue[qt] = v
+			qt++
+			re = edge_next[re]
+		}
+		for qh < qt {
+			u := queue[qh]
+			qh++
+			fu := fail[u]
+			u_base := int(u) * num_classes
+			f_base := int(fu) * num_classes
+			for c := 1; c < num_classes; c++ {
+				trans[u_base + c] = trans[f_base + c]
+			}
+			mut e := first_edge[u]
+			for e != -1 {
+				v := edge_to[e]
+				c := int(edge_cls[e])
+				trans[u_base + c] = v
+				fv := trans[f_base + c]
+				fail[v] = fv
+				out_flags[v] |= out_flags[fv]
+				queue[qt] = v
+				qt++
+				e = edge_next[e]
+			}
+		}
+		return AcAutomaton{
+			byte_to_class: byte_to_class
+			num_classes:   num_classes
+			num_states:    num_states
+			dense:         true
+			trans:         trans
+			out_flags:     out_flags
+		}, true
+	}
+
+	mut csr_start := []i32{len: num_states + 1, init: 0}
+	mut total_edges := 0
+	for u := 0; u < num_states; u++ {
+		csr_start[u] = i32(total_edges)
+		mut e := first_edge[u]
+		for e != -1 {
+			total_edges++
+			e = edge_next[e]
+		}
+	}
+	csr_start[num_states] = i32(total_edges)
+	mut csr_cls := if total_edges > 0 { []u8{len: total_edges, init: 0} } else { []u8{} }
+	mut csr_to := if total_edges > 0 { []i32{len: total_edges, init: 0} } else { []i32{} }
+	for u := 0; u < num_states; u++ {
+		mut pos := int(csr_start[u])
+		mut e := first_edge[u]
+		for e != -1 {
+			csr_cls[pos] = edge_cls[e]
+			csr_to[pos] = edge_to[e]
+			pos++
+			e = edge_next[e]
+		}
+		start := int(csr_start[u])
+		end := int(csr_start[u + 1])
+		for i := start + 1; i < end; i++ {
+			kc := csr_cls[i]
+			kt := csr_to[i]
+			mut j := i - 1
+			for j >= start && csr_cls[j] > kc {
+				csr_cls[j + 1] = csr_cls[j]
+				csr_to[j + 1] = csr_to[j]
+				j--
+			}
+			csr_cls[j + 1] = kc
+			csr_to[j + 1] = kt
+		}
+	}
+	mut fail := []i32{len: num_states, init: 0}
+	mut qh := 0
+	mut qt := 0
+	for i := int(csr_start[0]); i < int(csr_start[1]); i++ {
+		v := csr_to[i]
+		fail[v] = 0
+		queue[qt] = v
+		qt++
+	}
+	for qh < qt {
+		u := queue[qh]
+		qh++
+		for i := int(csr_start[u]); i < int(csr_start[u + 1]); i++ {
+			c := csr_cls[i]
+			v := csr_to[i]
+			mut f := fail[u]
+			for f != 0 {
+				nxt := ac_csr_find(csr_start, csr_cls, csr_to, f, c)
+				if nxt != -1 {
+					f = nxt
+					break
+				}
+				f = fail[f]
+			}
+			if f == 0 {
+				nxt0 := ac_csr_find(csr_start, csr_cls, csr_to, 0, c)
+				if nxt0 != -1 {
+					f = nxt0
+				}
+			}
+			fail[v] = f
+			out_flags[v] |= out_flags[f]
+			queue[qt] = v
+			qt++
+		}
+	}
+	return AcAutomaton{
+		byte_to_class: byte_to_class
+		num_classes:   num_classes
+		num_states:    num_states
+		dense:         false
+		edge_start:    csr_start
+		edge_cls:      csr_cls
+		edge_to:       csr_to
+		fail:          fail
+		out_flags:     out_flags
+	}, true
+}
+
+fn ac_is_sensitive_key(ac &AcAutomaton, key string) bool {
+	if key == '' || ac.num_states <= 0 || ac.byte_to_class.len < 256
+		|| ac.out_flags.len < ac.num_states {
+		return false
+	}
+	mut state := i32(0)
+	if ac.dense {
+		stride := ac.num_classes
+		if stride <= 0 || ac.trans.len < ac.num_states * stride {
+			return false
+		}
+		unsafe {
+			kptr := key.str
+			b2c := &u8(ac.byte_to_class.data)
+			trans := &i32(ac.trans.data)
+			flags := &u8(ac.out_flags.data)
+			klen := key.len
+			for i := 0; i < klen; i++ {
+				cls := b2c[kptr[i]]
+				state = trans[int(state) * stride + int(cls)]
+				if (flags[state] & ac_flag_key) != 0 {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	for i := 0; i < key.len; i++ {
+		cls := ac.byte_to_class[key[i]]
+		state = ac_step_sparse(ac, state, cls)
+		if (ac.out_flags[state] & ac_flag_key) != 0 {
 			return true
+		}
+	}
+	return false
+}
+
+fn ac_is_sensitive_text(ac &AcAutomaton, text string) bool {
+	if text == '' || ac.num_states <= 0 || ac.byte_to_class.len < 256
+		|| ac.out_flags.len < ac.num_states {
+		return false
+	}
+	mut state := i32(0)
+	mut pending := u8(0)
+	if ac.dense {
+		stride := ac.num_classes
+		if stride <= 0 || ac.trans.len < ac.num_states * stride {
+			return false
+		}
+		unsafe {
+			tptr := text.str
+			b2c := &u8(ac.byte_to_class.data)
+			trans := &i32(ac.trans.data)
+			flags := &u8(ac.out_flags.data)
+			tlen := text.len
+			for i := 0; i < tlen; i++ {
+				b := tptr[i]
+				if pending != 0 {
+					if b == `=` || b == `:` {
+						return true
+					} else if b == `"` || b == `'` {
+						pending = if pending == 1 { u8(2) } else { u8(0) }
+					} else if is_kv_ws(b) {
+						pending = 2
+					} else {
+						pending = 0
+					}
+				}
+				cls := b2c[b]
+				state = trans[int(state) * stride + int(cls)]
+				fl := flags[state]
+				if (fl & ac_flag_sub) != 0 {
+					return true
+				}
+				if (fl & ac_flag_key) != 0 {
+					pending = 1
+				}
+			}
+		}
+		return false
+	}
+	for i := 0; i < text.len; i++ {
+		b := text[i]
+		if pending != 0 {
+			if b == `=` || b == `:` {
+				return true
+			} else if b == `"` || b == `'` {
+				pending = if pending == 1 { u8(2) } else { u8(0) }
+			} else if is_kv_ws(b) {
+				pending = 2
+			} else {
+				pending = 0
+			}
+		}
+		cls := ac.byte_to_class[b]
+		state = ac_step_sparse(ac, state, cls)
+		fl := ac.out_flags[state]
+		if (fl & ac_flag_sub) != 0 {
+			return true
+		}
+		if (fl & ac_flag_key) != 0 {
+			pending = 1
 		}
 	}
 	return false
@@ -1143,6 +1628,8 @@ mut:
 	max_value_bytes            int
 	max_input_bytes            int
 	value_overflow             OverflowAction
+	ac                         AcAutomaton
+	has_ac                     bool
 	alive                      bool
 }
 
@@ -1195,6 +1682,11 @@ pub fn new_redactor(cfg RedactionConfig) !Redactor {
 			subs << sub.clone()
 		}
 	}
+	mut ac := AcAutomaton{}
+	mut has_ac := false
+	if keys.len + subs.len >= ac_pattern_threshold {
+		ac, has_ac = ac_build_with_limit(keys, subs, max_ac_dense_cells)
+	}
 	st := &RedactorState{
 		sensitive_keys:             keys
 		sensitive_value_substrings: subs
@@ -1203,6 +1695,8 @@ pub fn new_redactor(cfg RedactionConfig) !Redactor {
 		max_value_bytes:            cfg.max_value_bytes
 		max_input_bytes:            cfg.max_input_bytes
 		value_overflow:             cfg.value_overflow
+		ac:                         ac
+		has_ac:                     has_ac
 		alive:                      true
 	}
 	return Redactor{
@@ -1213,6 +1707,9 @@ pub fn new_redactor(cfg RedactionConfig) !Redactor {
 fn is_sensitive_key_state(st &RedactorState, key string) bool {
 	if st == unsafe { nil } || !st.alive {
 		return false
+	}
+	if st.has_ac {
+		return ac_is_sensitive_key(&st.ac, key)
 	}
 	for pat in st.sensitive_keys {
 		if contains_ascii_ci(key, pat) {
@@ -1226,30 +1723,17 @@ fn is_sensitive_text_state(st &RedactorState, text string) bool {
 	if st == unsafe { nil } || !st.alive {
 		return false
 	}
+	if st.has_ac {
+		return ac_is_sensitive_text(&st.ac, text)
+	}
 	for sub in st.sensitive_value_substrings {
 		if contains_ascii_ci(text, sub) {
 			return true
 		}
 	}
 	for pat in st.sensitive_keys {
-		if pat.len == 0 || pat.len >= text.len {
-			continue
-		}
-		limit := text.len - pat.len - 1
-		for i := 0; i <= limit; i++ {
-			if ascii_eq_ci_at(text, i, pat) {
-				mut pos := i + pat.len
-				if pos < text.len && (text[pos] == `"` || text[pos] == `'`) {
-					pos++
-				}
-				for pos < text.len
-					&& (text[pos] == ` ` || text[pos] == `\t` || text[pos] == `\r` || text[pos] == `\n`) {
-					pos++
-				}
-				if pos < text.len && (text[pos] == `=` || text[pos] == `:`) {
-					return true
-				}
-			}
+		if has_kv_pattern_linear(text, pat) {
+			return true
 		}
 	}
 	return false
@@ -1437,6 +1921,10 @@ pub fn (mut r Redactor) destroy() {
 	mut st := r.state
 	r.state = unsafe { nil }
 	st.alive = false
+	if st.has_ac {
+		st.ac.destroy()
+		st.has_ac = false
+	}
 	if st.sensitive_keys.cap > 0 {
 		unsafe { st.sensitive_keys.free() }
 	}

@@ -181,6 +181,72 @@ then.int_secondary = 1
 then.int_tertiary = 1
 then.bool_output = true
 
+[cases.worker-shard-counter-and-histogram-merge-parity]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_merge_parity"
+when.int_input = 5
+when.int_arg = 7
+when.samples = [5, 10, 25, 100]
+then.ok = true
+then.error_code = ""
+then.int_output = 12
+then.int_secondary = 4
+then.int_tertiary = 6
+then.bool_output = true
+then.items = [2, 1, 1, 0]
+
+[cases.worker-shard-cardinality-caps-and-overflow-conserved]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_cardinality_caps"
+when.int_limit = 2
+when.int_input = 5
+then.ok = true
+then.error_code = ""
+then.int_output = 2
+then.int_secondary = 5
+then.int_tertiary = 1
+then.bool_output = true
+
+[cases.worker-shard-aggregate-u64-overflow-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_u64_overflow"
+then.ok = false
+then.error_code = "40213"
+then.category = "limit_exceeded"
+then.bool_output = true
+
+[cases.worker-shard-aggregate-hist-sum-inf-rejected-atomically]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_hist_sum_inf"
+then.ok = false
+then.error_code = "40212"
+then.category = "invalid_input"
+then.int_output = 1
+then.bool_output = true
+
+[cases.worker-shard-cross-registry-handle-rejected]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_cross_registry"
+then.ok = false
+then.error_code = "40206"
+then.category = "invalid_input"
+then.bool_output = true
+
+[cases.worker-shard-closed-fails-closed]
+at = ["unit"]
+writes = []
+when.operation = "meters_shard_closed"
+then.ok = false
+then.error_code = "40203"
+then.category = "closed"
+then.bool_output = true
+then.bool_secondary = true
+
 [approval]
 behavior_ref = "dr2b:71dcd3d878ce"
 assurance_ref = "dr2a:c846e5160339"

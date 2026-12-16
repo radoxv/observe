@@ -125,6 +125,18 @@ then.ok = false
 then.error_code = "40001"
 then.category = "invalid_input"
 
+[cases.redactor-aho-corasick-multi-pattern-parity]
+at = ["unit"]
+writes = []
+when.operation = "redactor_ac_multi_pattern"
+when.text_arg = "payload {\"API_TOKEN\"\r\n: \"secret99\"}"
+when.text_extra = "benign route=/orders status=200"
+then.ok = true
+then.error_code = ""
+then.bool_output = true
+then.bool_secondary = false
+then.text_output = "[REDACTED]"
+
 [approval]
 behavior_ref = "dr2b:8d4574f91a1f"
 assurance_ref = "dr2a:4055138c621d"

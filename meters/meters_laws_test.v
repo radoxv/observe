@@ -1162,3 +1162,286 @@ fn test_law_space_saving_large_k_heapsort_determinism() {
 		assert mh.entries[i].error == 0
 	}
 }
+
+fn verify_snapshots_equivalent(ref_snap &MeterSnapshot, sh_snap &MeterSnapshot, sum_abs_hist f64, n_hist u64, seed u64, phase string) {
+	assert ref_snap.metrics.len == sh_snap.metrics.len, 'seed=${seed} ${phase} metric count mismatch'
+	for mi := 0; mi < ref_snap.metrics.len; mi++ {
+		rm := ref_snap.metrics[mi]
+		sm := sh_snap.metrics[mi]
+		assert rm.name == sm.name && rm.kind == sm.kind, 'seed=${seed} ${phase} metric meta mismatch'
+		assert rm.series.len == sm.series.len, 'seed=${seed} ${phase} series count mismatch on ${rm.name}'
+		for si := 0; si < rm.series.len; si++ {
+			rs := rm.series[si]
+			ss := sm.series[si]
+			assert rs.overflow_bucket == ss.overflow_bucket, 'seed=${seed} ${phase} overflow flag mismatch'
+			assert label_entries_match(rs.labels, ss.labels), 'seed=${seed} ${phase} labels mismatch'
+			assert rs.counter_val == ss.counter_val, 'seed=${seed} ${phase} counter mismatch'
+			assert rs.hist_count == ss.hist_count, 'seed=${seed} ${phase} hist_count mismatch'
+			assert rs.hist_buckets.len == ss.hist_buckets.len
+			mut bsum := u64(0)
+			for bi := 0; bi < rs.hist_buckets.len; bi++ {
+				assert rs.hist_buckets[bi] == ss.hist_buckets[bi], 'seed=${seed} ${phase} hist bucket mismatch'
+				bsum += ss.hist_buckets[bi]
+			}
+			assert bsum == ss.hist_count
+			if rs.hist_count > 0 {
+				assert rs.hist_min == ss.hist_min, 'seed=${seed} ${phase} hist_min mismatch'
+				assert rs.hist_max == ss.hist_max, 'seed=${seed} ${phase} hist_max mismatch'
+				tol := f64(n_hist + 1) * 1.0e-12 * sum_abs_hist + 1.0e-12
+				diff := math.abs(rs.hist_sum - ss.hist_sum)
+				assert diff <= tol, 'seed=${seed} ${phase} hist_sum diff=${diff} > tol=${tol}'
+			}
+		}
+	}
+}
+
+fn test_law_worker_shard_linearization_differential_oracle() {
+	seed := u64(0xbadc0ffee0009102)
+	mut rng := Lcg{
+		state: seed
+	}
+	mut red := make_laws_redactor()!
+	defer {
+		red.destroy()
+	}
+	red_ref := red.ref()!
+	mut pool := build_key_universe(36)
+	defer {
+		free_string_pool(mut pool)
+	}
+	mut bounds := [-10.0, 0.0, 5.0, 20.0, 100.0]
+	defer {
+		unsafe { bounds.free() }
+	}
+
+	// Verify both .reject and .overflow_bucket policies against an unsharded reference registry.
+	mut policies := [CardinalityOverflowPolicy.reject, CardinalityOverflowPolicy.overflow_bucket]
+	defer {
+		unsafe { policies.free() }
+	}
+	for pi := 0; pi < policies.len; pi++ {
+		pol := policies[pi]
+		cfg := RegistryConfig{
+			max_metrics:           4
+			max_series_per_metric: 12
+			max_total_series:      24
+			max_labels_per_series: 4
+			max_label_key_bytes:   32
+			max_label_value_bytes: 64
+			max_histogram_buckets: 8
+			overflow_policy:       pol
+			redactor:              red_ref
+			enable_heavy_hitters:  true
+			heavy_hitters:         HeavyHitterConfig{
+				scope:               .all_accepted
+				max_buckets:         8
+				max_key_bytes:       64
+				max_total_key_bytes: 512
+			}
+		}
+		mut ref_reg := new_registry(cfg)!
+		mut sh_reg := new_registry(cfg)!
+
+		rc := ref_reg.register_counter('req_total', '1', 'requests')!
+		rh := ref_reg.register_histogram('lat_ms', 'ms', 'latency', bounds)!
+		sc := sh_reg.register_counter('req_total', '1', 'requests')!
+		sh := sh_reg.register_histogram('lat_ms', 'ms', 'latency', bounds)!
+
+		mut shards := []WorkerMeterShard{cap: 4}
+		for _ in 0 .. 4 {
+			shards << sh_reg.new_worker_shard()!
+		}
+
+		mut lbl_a := [
+			Label{
+				key:   'route'
+				value: ''
+			},
+			Label{
+				key:   'token'
+				value: ''
+			},
+		]
+		mut lbl_b := [
+			Label{
+				key:   'token'
+				value: ''
+			},
+			Label{
+				key:   'route'
+				value: ''
+			},
+		]
+		mut sum_abs_hist := 0.0
+		mut n_hist := u64(0)
+		mut ind_counter_total := u64(0)
+		mut ind_hist_sum := 0.0
+		mut ind_accepted_obs := u64(0)
+
+		for step := 0; step < 320; step++ {
+			op := int(rng.next_u64() % 10)
+			wid := int(rng.next_u64() % 4)
+			kidx := int(rng.next_u64() % u64(pool.len))
+			tidx := int(rng.next_u64() % u64(pool.len))
+			lbl_a[0] = Label{
+				key:   'route'
+				value: pool[kidx]
+			}
+			lbl_a[1] = Label{
+				key:   'token'
+				value: pool[tidx]
+			}
+			lbl_b[0] = lbl_a[1]
+			lbl_b[1] = lbl_a[0]
+			use_empty := (rng.next_u64() % 7) == 0
+			use_perm := (rng.next_u64() & 1) == 1
+			lbls := if use_empty {
+				[]Label{}
+			} else if use_perm {
+				lbl_b
+			} else {
+				lbl_a
+			}
+
+			if op < 5 {
+				delta := if (rng.next_u64() % 11) == 0 {
+					u64(0)
+				} else {
+					(rng.next_u64() % 17) + 1
+				}
+				mut ref_err := 0
+				ref_reg.counter_add(rc, delta, lbls) or {
+					ref_err = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				mut sh_err := 0
+				if (step % 9) == 0 {
+					sh_reg.counter_add(sc, delta, lbls) or {
+						sh_err = errors.code_of(err)
+						errors.destroy_error(err)
+					}
+				} else {
+					shards[wid].counter_add(sc, delta, lbls) or {
+						sh_err = errors.code_of(err)
+						errors.destroy_error(err)
+					}
+				}
+				assert ref_err == sh_err, 'seed=${seed} step=${step} counter err mismatch ${ref_err} != ${sh_err}'
+				if ref_err == 0 {
+					ind_counter_total += delta
+					ind_accepted_obs++
+				}
+			} else if op < 9 {
+				// Mix non-dyadic decimals (0.1, 1/3), negative zero (-0.0), and signed values.
+				val := if (step % 17) == 0 {
+					-0.0
+				} else if (step % 13) == 0 {
+					0.1 * f64(i64(rng.next_u64() % 100) - 50)
+				} else if (step % 7) == 0 {
+					f64(i64(rng.next_u64() % 90) - 30) / 3.0
+				} else {
+					f64(i64(rng.next_u64() % 240) - 40) * 0.5
+				}
+				mut ref_err := 0
+				ref_reg.histogram_observe(rh, val, lbls) or {
+					ref_err = errors.code_of(err)
+					errors.destroy_error(err)
+				}
+				mut sh_err := 0
+				if (step % 11) == 0 {
+					sh_reg.histogram_observe(sh, val, lbls) or {
+						sh_err = errors.code_of(err)
+						errors.destroy_error(err)
+					}
+				} else {
+					shards[wid].histogram_observe(sh, val, lbls) or {
+						sh_err = errors.code_of(err)
+						errors.destroy_error(err)
+					}
+				}
+				assert ref_err == sh_err, 'seed=${seed} step=${step} hist err mismatch ${ref_err} != ${sh_err}'
+				if ref_err == 0 {
+					sum_abs_hist += math.abs(val)
+					ind_hist_sum += val
+					n_hist++
+					ind_accepted_obs++
+				}
+			} else {
+				shards[wid].flush()!
+			}
+
+			// Verify live snapshot & stats linearization mid-stream without flushing shards!
+			if (step % 40) == 39 {
+				rst := ref_reg.stats()
+				sst := sh_reg.stats()
+				assert rst.metric_count == sst.metric_count
+				assert rst.total_series == sst.total_series
+				assert rst.cardinality_rejections == sst.cardinality_rejections
+				assert rst.overflow_bucket_hits == sst.overflow_bucket_hits
+				assert rst.total_observations == sst.total_observations
+				assert sst.total_observations == ind_accepted_obs
+				mut rsnap := ref_reg.snapshot()!
+				mut ssnap := sh_reg.snapshot()!
+				verify_snapshots_equivalent(&rsnap, &ssnap, sum_abs_hist, n_hist, seed,
+					'midstream')
+				// Independent conservation check (not relying on ref_reg internals).
+				mut agg_cnt := u64(0)
+				mut agg_hcnt := u64(0)
+				mut agg_hsum := 0.0
+				for m in ssnap.metrics {
+					for sr in m.series {
+						if m.kind == .counter {
+							agg_cnt += sr.counter_val
+						} else if m.kind == .histogram {
+							agg_hcnt += sr.hist_count
+							agg_hsum += sr.hist_sum
+						}
+					}
+				}
+				assert agg_cnt == ind_counter_total
+				assert agg_hcnt == n_hist
+				tol_ind := f64(n_hist + 1) * 1.0e-12 * sum_abs_hist + 1.0e-12
+				assert math.abs(agg_hsum - ind_hist_sum) <= tol_ind
+				rsnap.destroy()
+				ssnap.destroy()
+			}
+		}
+
+		// Close both registries, verify post-close rejections and snapshot equivalence.
+		ref_reg.close()
+		sh_reg.close()
+		if _ := shards[0].counter_inc(sc, []Label{}) {
+			assert false
+		} else {
+			assert errors.code_of(err) == err_closed
+			errors.destroy_error(err)
+		}
+		for i := 0; i < shards.len; i++ {
+			shards[i].destroy()
+		}
+		unsafe {
+			shards.free()
+			lbl_a.free()
+			lbl_b.free()
+		}
+
+		mut rsnap_end := ref_reg.snapshot()!
+		mut ssnap_end := sh_reg.snapshot()!
+		verify_snapshots_equivalent(&rsnap_end, &ssnap_end, sum_abs_hist, n_hist, seed,
+			'post_close')
+		rsnap_end.destroy()
+		ssnap_end.destroy()
+
+		mut rhh := ref_reg.heavy_hitters_snapshot()!
+		mut shh := sh_reg.heavy_hitters_snapshot()!
+		assert rhh.metrics.len == shh.metrics.len
+		for mi := 0; mi < rhh.metrics.len; mi++ {
+			assert rhh.metrics[mi].tracked_observations == shh.metrics[mi].tracked_observations
+		}
+		rhh.destroy()
+		shh.destroy()
+
+		ref_reg.destroy()
+		sh_reg.destroy()
+	}
+}

@@ -21,7 +21,7 @@ returns, and sanitizer verification.
 |---|---|---|---|---|
 | **Value (0 heap)** | All `*Config`, `*Stats`, `TraceId`, `SpanId`, `TraceFlags`, `TraceContext`, `AttrView`, `ClockRef`, `RedactorRef`, `IdGeneratorRef`, `LogSinkRef`, `SpanSinkRef`, `ByteWriterRef`, `Label`, `CounterHandle`, `GaugeHandle`, `HistogramHandle`, `SamplerConfig`, `LogRecordView`, `SpanEventView`, `SpanView` | Value (borrowed refs/views valid only while backing owner lives) | None (do not free borrowed view strings/slices) | Freely copyable while backing owner lives |
 | **Immutable after construction (heap-backed, single owner)** | `Redactor` | Thread-safe read-only via `RedactorRef` (bound to internal heap state) | Call `destroy()` idempotently after all referencing loggers/registries/tracers/spans are destroyed | **Single owner only:** publish via `red.ref()!`; survives moving `Redactor` by value; never destroy shallow copies |
-| **Single-owner mutable value / record** | `Attr`, `LogRecord`, `SpanEvent`, `SpanData`, `Span`, `MeterSnapshot`, `HeavyHitterSnapshot` | Single owner (not thread-safe; `Span` holds ref-count to `TracerState`) | Call `destroy()` idempotently (or `observe.destroy_attrs(mut slice)`) | **Single owner only:** call `clone()` for independent copies; never destroy shallow copies |
+| **Single-owner mutable value / record** | `Attr`, `LogRecord`, `SpanEvent`, `SpanData`, `Span`, `WorkerMeterShard`, `MeterSnapshot`, `HeavyHitterSnapshot` | Single owner (not thread-safe; `Span` holds ref-count to `TracerState`; `WorkerMeterShard` holds ref-count to `MeterRegistryState` and synchronizes live `snapshot()`/`close()` via its own uncontended per-shard mutex) | Call `destroy()` idempotently (or `observe.destroy_attrs(mut slice)`) | **Single owner only:** call `clone()` for independent copies (or `reg.new_worker_shard()` per worker thread); never destroy shallow copies |
 | **Thread-safe single-owner sink / generator (heap-backed)** | `IdGenerator`, `BufferWriter`, `NullSink`, `MemorySink`, `RingSink`, `WriterSink`, `LogFanoutSink`, `SpanFanoutSink` | Thread-safe (internal mutex or atomics protect all operations; refs bind to internal heap state, never stack handle address) | Call `destroy()` idempotently **after** quiescence and after all loggers/tracers/spans/fanouts referencing their refs are destroyed | **Single owner only:** publish via `gen.ref()!` / `log_sink_ref()!` / `span_sink_ref()!` / `byte_writer_ref()!`; never destroy shallow copies |
 | **Ref-counted shared-state handle** | `Logger`, `MeterRegistry`, `Tracer` | Thread-safe across cloned handles (`&T` methods operate on synchronized heap state) | Call `destroy()` on every owned handle; shared heap state frees when `ref_count == 0` | **Single owner per handle:** call `clone_handle()` while source is live before cross-thread handoff; never destroy shallow copies or destroy a handle concurrently with its own use |
 
@@ -44,7 +44,7 @@ Because `ClockRef`, `RedactorRef`, `IdGeneratorRef`, `LogSinkRef`,
 - **Reverse teardown order & quiescence:** Callers MUST wait for all concurrent
   operations (`emit`, `end`, `write`, `snapshot`) to return (quiescence) and
   destroy objects in reverse dependency order:
-  1. End and `destroy()` all active `Span`s.
+  1. End and `destroy()` all active `Span`s; join worker threads and `destroy()` all `WorkerMeterShard`s.
   2. `destroy()` all `Logger` (including `with_attrs()` children and
      `clone_handle()` clones), `MeterRegistry`, and `Tracer` handles.
   3. `destroy()` `LogFanoutSink` / `SpanFanoutSink` before destroying their
@@ -136,10 +136,21 @@ Closing or destroying a `Tracer` handle prevents new `start_*` / `flush` /
      dispatch sequentially across targets with **zero locks held** and zero
      per-write allocations. Dispatch graphs MUST be acyclic (fanout cycles are
      caller bugs).
-3. **Strict single-mutex serialization for `MeterRegistry` and concrete sinks:**
-   - `MeterRegistry` serializes registrations, metric observations, `snapshot()`,
-     `stats()`, and `close()` under one internal mutex with zero callbacks
-     invoked while locked.
+3. **Strict acyclic lock ordering for `MeterRegistry`, `WorkerMeterShard`, and concrete sinks:**
+   - `MeterRegistry` serializes registrations, direct observations,
+     `snapshot()`, `heavy_hitters_snapshot()`, `stats()`, and `close()` under
+     `MeterRegistryState.mtx` with zero external callbacks invoked while
+     locked.
+   - Each `WorkerMeterShard` protects its hot-path accumulation slots under its
+     own uncontended `WorkerShardState.mtx` (zero global mutex acquisition on
+     cached normal series). Whenever multi-shard coordination is needed
+     (`snapshot()`, `stats()`, `heavy_hitters_snapshot()`, `close()`, or
+     non-mutating aggregate overflow preflight), locks are acquired via strict
+     acyclic 2-phase locking in immutable shard-list order
+     (**`MeterRegistryState.mtx -> shard_1.mtx -> ... -> shard_k.mtx`**);
+     single-shard operations (`cold_path`, `flush()`, `destroy()`) acquire
+     `MeterRegistryState.mtx -> s.mtx`, and no worker thread ever acquires
+     `MeterRegistryState.mtx` while holding any shard mutex.
    - `MemorySink`, `RingSink`, `WriterSink`, and `BufferWriter` serialize writes,
      reads/clones, `clear()`, `flush()`, and `close()` under their respective
      internal mutexes. `WriterSink` invokes `ByteWriterRef.write` under its own
@@ -174,7 +185,7 @@ Closing or destroying a `Tracer` handle prevents new `start_*` / `flush` /
 | `Logger.emit` / `emit_with_trace` (validation/overflow/redaction error) | Sink NOT invoked; `rejected` incremented; no partial record emitted |
 | `Logger.emit` (sink error) | `sink_errors` incremented; sink's own error atomicity applies |
 | `MeterRegistry.register_*` (duplicate/limit/invalid bounds) | Registry definitions and handles unchanged |
-| `MeterRegistry.counter_add` / `gauge_*` / `histogram_observe` (invalid handle/label/duplicate/`NaN`/`Inf`/overflow/cardinality `.reject`) | Series map and metric values **strictly unchanged** (preflighted before mutation; `cardinality_rejections` counter incremented only on `.reject`) |
+| `MeterRegistry.counter_add` / `gauge_*` / `histogram_observe` & `WorkerMeterShard.counter_add` / `histogram_observe` (invalid handle/label/duplicate/`NaN`/`Inf`/aggregate `u64` or `f64` overflow/cardinality `.reject`) | Series map, shard slots, and metric values **strictly unchanged** (preflighted before mutation; `cardinality_rejections` counter incremented only on `.reject`) |
 | `Tracer.start_span*` (closed/invalid/canceled ctx) | No span created; sink NOT invoked |
 | `Span.set_attr` / `add_event` / `set_status` (ended/overflow/invalid) | Span attributes/events/status unchanged |
 | `Span.end` / `Span.end_ctx` (pre-dispatch clock/invalid-ctx error) | Span remains open; sink NOT invoked |
