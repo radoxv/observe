@@ -1669,6 +1669,14 @@ pub fn new_redactor(cfg RedactionConfig) !Redactor {
 		if sub.len == 0 || !is_valid_utf8(sub) {
 			return errors.new_literal(err_invalid_config, .invalid_input, 'invalid sensitive value substring')
 		}
+		if contains_ascii_ci(cfg.policy.replacement, sub) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'redaction replacement matches sensitive value substring')
+		}
+	}
+	for pat in cfg.policy.sensitive_keys {
+		if has_kv_pattern_linear(cfg.policy.replacement, pat) {
+			return errors.new_literal(err_invalid_config, .invalid_input, 'redaction replacement matches sensitive key pattern')
+		}
 	}
 	mut keys := []string{cap: cfg.policy.sensitive_keys.len}
 	for pat in cfg.policy.sensitive_keys {

@@ -4,6 +4,11 @@ All notable changes to `radoxv/observe` are documented in this file.
 
 ## [Unreleased]
 
+- `observe`: tighten `new_redactor` config validation (fail-closed, potentially rejecting misconfigured 0.3.0 replacements) to reject `policy.replacement` values that match a configured sensitive value substring or sensitive key pattern (`err_invalid_config`), enforcing redaction idempotence (`!red.is_sensitive_text(out)`), and add a pinned-seed randomized W3C `traceparent` malformed-header property oracle (`observe_laws_test.v`).
+- `observe.meters`: track active histogram magnitude-lease shard count (`hist_sum_leased_shards`) with conservative upper-bound binary64 accounting (`math.nextafter` upward rounding) that resets residual rounding drift cleanly to `0.0` whenever active leased shards return to `0`, guard hash-table and shard capacity doubling against signed `int` overflow, and add 66-grant/65-return non-consolidating lease tests, strict error-atomicity overflow checks, and `max_buckets == 1` sharded-vs-direct Space-Saving parity tests (`meters/meters_test.v`).
+- `observe.sinks`: enforce a stricter-than-0.0.4 fail-closed policy in `format_metrics_text` / `WriterSink.write_metrics_text` rejecting non-`\n`/`\t` control bytes (including `\r`/CRLF, NUL, and DEL) on hand-built snapshot descriptions and label values (`err_invalid_input`), reject duplicate and histogram-suffix-colliding metric names (`_bucket`/`_sum`/`_count`), reserved `__*` non-overflow labels, contradictory `overflow_bucket` labels, duplicate label keys, and duplicate effective series (including label permutations, dual overflow buckets, and Prometheus empty-label-value equivalence while preserving JSONL semantics) while canonicalizing label order across both metrics formatters, and add exhaustive `0x00..0x7f` sweep + randomized Prometheus 0.0.4 / JSONL delimiter escaping oracle tests (`sinks/sinks_test.v`, `sinks/sinks_laws_test.v`).
+- Tests: eliminate all 5 immutable-to-mutable pointer aliasing patterns (`mem-unsafe-mut-alias-hazard`) across concurrent worker tests by returning typed thread results directly from `spawn` (`observe_test.v`, `observe_laws_test.v`, `meters/meters_test.v`).
+
 ## 0.3.0
 
 - `observe`: added adaptive multi-pattern Aho-Corasick scanning inside `Redactor` (`observe.v`):

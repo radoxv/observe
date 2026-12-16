@@ -247,6 +247,7 @@ mut:
 	hist_count_credit_avail u64
 	hist_sum                f64
 	hist_sum_leased_mag     f64
+	hist_sum_leased_shards  int
 	hist_min                f64
 	hist_max                f64
 	hist_buckets            []u64
@@ -533,7 +534,7 @@ fn metric_index_normal_series(mut m MetricDef, sidx int) {
 		m.series_ht_mask = new_mask
 		return
 	}
-	if m.normal_count * 2 > m.series_ht.len {
+	if m.series_ht.len <= max_int / 2 && m.normal_count > m.series_ht.len / 2 {
 		new_cap := m.series_ht.len * 2
 		mut new_ht := []int{len: new_cap, init: -1}
 		new_mask := new_cap - 1
@@ -1081,7 +1082,7 @@ fn histogram_observe_locked(mut st MeterRegistryState, metric_idx int, value f64
 		mut next_sum := sr.hist_sum + value
 		need_exact := sr.hist_count_credit_avail == 0 || math.is_nan(next_sum)
 			|| math.is_inf(next_sum, 0)
-			|| (sr.hist_sum_leased_mag > 0.0 && math.abs(next_sum) + sr.hist_sum_leased_mag > hist_sum_grant_bound)
+			|| (sr.hist_sum_leased_shards > 0 && math.abs(next_sum) + sr.hist_sum_leased_mag > hist_sum_grant_bound)
 		if need_exact {
 			if st.shards_head != unsafe { nil } && !is_ov {
 				lock_all_shards_locked(st)

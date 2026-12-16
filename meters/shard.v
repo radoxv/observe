@@ -115,10 +115,19 @@ fn grant_hist_sum_lease(mut sr SeriesData) f64 {
 		return 0.0
 	}
 	lease := if half > hist_sum_lease_chunk { hist_sum_lease_chunk } else { half }
-	if math.abs(sr.hist_sum) + (sr.hist_sum_leased_mag + lease) > hist_sum_safe_bound {
+	raw_leased := sr.hist_sum_leased_mag + lease
+	next_leased := if sr.hist_sum_leased_mag > 0.0 {
+		math.nextafter(raw_leased, math.inf(1))
+	} else {
+		lease
+	}
+	if next_leased <= sr.hist_sum_leased_mag || math.is_nan(next_leased)
+		|| math.is_inf(next_leased, 0)
+		|| math.abs(sr.hist_sum) + next_leased > hist_sum_safe_bound {
 		return 0.0
 	}
-	sr.hist_sum_leased_mag += lease
+	sr.hist_sum_leased_mag = next_leased
+	sr.hist_sum_leased_shards++
 	return lease
 }
 
@@ -198,13 +207,26 @@ fn unlock_all_shards_locked(st &MeterRegistryState) {
 	}
 }
 
+fn release_hist_mag_lease_amount(mut sr SeriesData, amount f64) {
+	if amount <= 0.0 {
+		return
+	}
+	if sr.hist_sum_leased_shards > 0 {
+		sr.hist_sum_leased_shards--
+	}
+	if sr.hist_sum_leased_shards == 0 {
+		sr.hist_sum_leased_mag = 0.0
+	} else if sr.hist_sum_leased_mag > amount {
+		rem := sr.hist_sum_leased_mag - amount
+		sr.hist_sum_leased_mag = math.nextafter(rem, math.inf(1))
+	} else {
+		sr.hist_sum_leased_mag = 0.0
+	}
+}
+
 fn return_hist_mag_lease(mut sr SeriesData, mut slot ShardSlot) {
 	if slot.hist_sum_mag_limit > 0.0 {
-		if sr.hist_sum_leased_mag > slot.hist_sum_mag_limit {
-			sr.hist_sum_leased_mag -= slot.hist_sum_mag_limit
-		} else {
-			sr.hist_sum_leased_mag = 0.0
-		}
+		release_hist_mag_lease_amount(mut sr, slot.hist_sum_mag_limit)
 		slot.hist_sum_mag_limit = 0.0
 	}
 }
@@ -352,6 +374,7 @@ fn flush_series_hist_all_locked(mut st MeterRegistryState, metric_idx int, serie
 		cur = cur.next
 	}
 	sr.hist_sum_leased_mag = 0.0
+	sr.hist_sum_leased_shards = 0
 }
 
 // merge_active_shards_into_snapshot_locked atomically freezes all shards via 2PL
@@ -460,11 +483,10 @@ fn shard_append_slot_locked(mut s WorkerShardState, slot ShardSlot) int {
 				16
 			}
 		} else {
-			grown := s.slots.cap * 2
-			if grown > s.cfg.max_total_series {
+			if s.slots.cap > s.cfg.max_total_series / 2 {
 				s.cfg.max_total_series
 			} else {
-				grown
+				s.slots.cap * 2
 			}
 		}
 		if new_cap <= s.slots.len {
@@ -493,11 +515,10 @@ fn shard_install_key_private(mut s WorkerShardState, metric_idx int, sorted []La
 				16
 			}
 		} else {
-			grown := s.key_entries.cap * 2
-			if grown > s.cfg.max_total_series {
+			if s.key_entries.cap > s.cfg.max_total_series / 2 {
 				s.cfg.max_total_series
 			} else {
-				grown
+				s.key_entries.cap * 2
 			}
 		}
 		if new_cap <= s.key_entries.len {
@@ -526,7 +547,7 @@ fn shard_install_key_private(mut s WorkerShardState, metric_idx int, sorted []La
 		shard_ht_insert_raw(mut s.ht, s.ht_mask, mh, kidx)
 		return
 	}
-	if s.key_entries.len * 2 > s.ht.len {
+	if s.ht.len <= max_int / 2 && s.key_entries.len > s.ht.len / 2 {
 		new_cap := s.ht.len * 2
 		mut new_ht := []int{len: new_cap, init: -1}
 		new_mask := new_cap - 1
@@ -841,11 +862,7 @@ fn shard_histogram_cold_path(mut s WorkerShardState, h HistogramHandle, value f6
 				sr.hist_count_credit_avail += cnt_lease
 			}
 			if mag_lease > 0.0 {
-				if sr.hist_sum_leased_mag > mag_lease {
-					sr.hist_sum_leased_mag -= mag_lease
-				} else {
-					sr.hist_sum_leased_mag = 0.0
-				}
+				release_hist_mag_lease_amount(mut sr, mag_lease)
 			}
 		}
 		s.mtx.unlock()
@@ -885,13 +902,18 @@ fn shard_histogram_slow_path(mut s WorkerShardState, metric_idx int, slot_idx in
 	mut slot := &s.slots[slot_idx]
 	preview_after_self := (sr.hist_sum + slot.hist_sum) + value
 	rem_leased := if sr.hist_sum_leased_mag > slot.hist_sum_mag_limit {
-		sr.hist_sum_leased_mag - slot.hist_sum_mag_limit
+		math.nextafter(sr.hist_sum_leased_mag - slot.hist_sum_mag_limit, math.inf(1))
 	} else {
 		0.0
 	}
+	other_leased_shards := sr.hist_sum_leased_shards - if slot.hist_sum_mag_limit > 0.0 {
+		1
+	} else {
+		0
+	}
 	need_all := (sr.hist_count_credit_avail + slot.hist_count_credit) == 0
 		|| math.is_nan(preview_after_self) || math.is_inf(preview_after_self, 0)
-		|| (rem_leased > 0.0 && math.abs(preview_after_self) + rem_leased > hist_sum_grant_bound)
+		|| (other_leased_shards > 0 && math.abs(preview_after_self) + rem_leased > hist_sum_grant_bound)
 
 	mut commit_next := 0.0
 	if need_all {

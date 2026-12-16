@@ -9,29 +9,32 @@ fn custom_wall_ok(_ voidptr) !bclock.Timestamp {
 	return bclock.new_timestamp(1_700_000_123, 0, 0, .utc_z, 0, .manual)
 }
 
-fn id_worker(gen_ref IdGeneratorRef, count int, out_ptr &TraceId, offset int) {
-	for i := 0; i < count; i++ {
+fn id_worker(gen_ref IdGeneratorRef, count int) []TraceId {
+	mut out := []TraceId{cap: count}
+	for _ in 0 .. count {
 		tid := gen_ref.next_trace_id() or {
 			errors.destroy_error(err)
 			panic('worker failed next_trace_id')
 		}
-		unsafe {
-			mut dst := &TraceId(out_ptr)
-			dst[offset + i] = tid
-		}
+		out << tid
 	}
+	return out
 }
 
-fn run_id_workers_test(gen_ref IdGeneratorRef, n_threads int, per_thread int, out_ptr &TraceId) {
-	mut threads := []thread{cap: n_threads}
+fn run_id_workers_test(gen_ref IdGeneratorRef, n_threads int, per_thread int, mut results []TraceId) {
+	mut threads := []thread []TraceId{cap: n_threads}
 	defer {
 		unsafe { threads.free() }
 	}
-	for i := 0; i < n_threads; i++ {
-		threads << spawn id_worker(gen_ref, per_thread, out_ptr, i * per_thread)
+	for _ in 0 .. n_threads {
+		threads << spawn id_worker(gen_ref, per_thread)
 	}
 	for i := 0; i < n_threads; i++ {
-		threads[i].wait()
+		mut part := threads[i].wait()
+		for j := 0; j < part.len; j++ {
+			results[i * per_thread + j] = part[j]
+		}
+		unsafe { part.free() }
 	}
 }
 
@@ -334,7 +337,7 @@ fn test_id_generator_move_and_concurrent_tsan() {
 	defer {
 		unsafe { results.free() }
 	}
-	run_id_workers_test(ref1, n_threads, per_thread, unsafe { &results[0] })
+	run_id_workers_test(ref1, n_threads, per_thread, mut results)
 	for i := 0; i < results.len; i++ {
 		assert results[i].is_valid()
 	}
@@ -636,7 +639,7 @@ fn test_redactor_text_scanning_and_utf8_truncation() {
 	}
 }
 
-fn ac_read_worker(r RedactorRef, iterations int, out_ptr &int, idx int) {
+fn ac_read_worker(r RedactorRef, iterations int) int {
 	mut hits := 0
 	for i := 0; i < iterations; i++ {
 		if r.is_sensitive_key('user_api_token_v2') {
@@ -662,10 +665,7 @@ fn ac_read_worker(r RedactorRef, iterations int, out_ptr &int, idx int) {
 			unsafe { s.free() }
 		}
 	}
-	unsafe {
-		mut dst := &int(out_ptr)
-		dst[idx] = hits
-	}
+	return hits
 }
 
 fn test_redactor_aho_corasick_crossover_and_concurrency() {
@@ -764,22 +764,17 @@ fn test_redactor_aho_corasick_crossover_and_concurrency() {
 	rref := big_red.ref()!
 	n_threads := 4
 	iters := 64
-	mut results := []int{len: n_threads, init: 0}
-	mut ths := []thread{cap: n_threads}
+	mut ths := []thread int{cap: n_threads}
 	defer {
 		unsafe {
-			results.free()
 			ths.free()
 		}
 	}
-	for t := 0; t < n_threads; t++ {
-		ths << spawn ac_read_worker(rref, iters, unsafe { &results[0] }, t)
+	for _ in 0 .. n_threads {
+		ths << spawn ac_read_worker(rref, iters)
 	}
 	for t := 0; t < n_threads; t++ {
-		ths[t].wait()
-	}
-	for t := 0; t < n_threads; t++ {
-		assert results[t] == iters * 4 + (iters / 4)
+		assert ths[t].wait() == iters * 4 + (iters / 4)
 	}
 
 	// Idempotent destroy releases automaton cleanly under LSan.
@@ -788,4 +783,121 @@ fn test_redactor_aho_corasick_crossover_and_concurrency() {
 	assert !big_red.is_valid()
 	assert !big_red.is_sensitive_key('password')
 	assert !big_red.is_sensitive_text('password=1')
+}
+
+fn test_redactor_rejects_sensitive_replacement_and_preserves_idempotence() {
+	mut keys := ['password', 'secret', 'token']
+	mut subs := ['Bearer ']
+	defer {
+		unsafe {
+			(&array(&keys)).free()
+			(&array(&subs)).free()
+		}
+	}
+
+	// Reject sensitive replacements across exact, case-folded, and quoted/whitespace kv shapes.
+	mut bad_reps := [
+		'Bearer [REDACTED]',
+		'BEARER [REDACTED]',
+		'password=REDACTED',
+		'PassWord : masked',
+		'token" \t: x',
+		"secret'\t=1",
+	]
+	defer {
+		unsafe { (&array(&bad_reps)).free() }
+	}
+	for i := 0; i < bad_reps.len; i++ {
+		if _ := new_redactor(RedactionConfig{
+			policy:                     errors.RedactionPolicy{
+				sensitive_keys: keys
+				replacement:    bad_reps[i]
+			}
+			sensitive_value_substrings: subs
+			max_key_bytes:              64
+			max_value_bytes:            64
+			max_input_bytes:            256
+			value_overflow:             .truncate
+		})
+		{
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+
+	// Negative boundary: bare sensitive key word without '=' or ':' is NOT sensitive text and must succeed.
+	mut bare_red := new_redactor(RedactionConfig{
+		policy:                     errors.RedactionPolicy{
+			sensitive_keys: keys
+			replacement:    'password'
+		}
+		sensitive_value_substrings: subs
+		max_key_bytes:              64
+		max_value_bytes:            64
+		max_input_bytes:            256
+		value_overflow:             .truncate
+	})!
+	defer {
+		bare_red.destroy()
+	}
+	assert !bare_red.is_sensitive_text(bare_red.replacement())
+
+	// At/above Aho-Corasick crossover (>= 8 total patterns): same rejection + idempotence parity.
+	mut ac_keys := [
+		'password',
+		'secret',
+		'token',
+		'api_key',
+		'cookie',
+		'auth',
+		'credential',
+		'session',
+	]
+	defer {
+		unsafe { (&array(&ac_keys)).free() }
+	}
+	for i := 0; i < bad_reps.len; i++ {
+		if _ := new_redactor(RedactionConfig{
+			policy:                     errors.RedactionPolicy{
+				sensitive_keys: ac_keys
+				replacement:    bad_reps[i]
+			}
+			sensitive_value_substrings: subs
+			max_key_bytes:              64
+			max_value_bytes:            64
+			max_input_bytes:            256
+			value_overflow:             .truncate
+		})
+		{
+			assert false
+		} else {
+			assert errors.code_of(err) == err_invalid_config
+			errors.destroy_error(err)
+		}
+	}
+	mut ac_red := new_redactor(RedactionConfig{
+		policy:                     errors.RedactionPolicy{
+			sensitive_keys: ac_keys
+			replacement:    'SECRET_MASKED'
+		}
+		sensitive_value_substrings: subs
+		max_key_bytes:              64
+		max_value_bytes:            64
+		max_input_bytes:            256
+		value_overflow:             .truncate
+	})!
+	defer {
+		ac_red.destroy()
+	}
+	assert ac_red.state.has_ac
+	assert !ac_red.is_sensitive_text(ac_red.replacement())
+	s, was_red := ac_red.sanitize_text('hdr: Bearer \x00topsecret', 64, .truncate)!
+	defer {
+		unsafe { s.free() }
+	}
+	assert was_red
+	assert s == 'SECRET_MASKED'
+	assert !ac_red.is_sensitive_text(s)
 }
