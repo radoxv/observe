@@ -4,6 +4,17 @@ All notable changes to `radoxv/observe` are documented in this file.
 
 ## [Unreleased]
 
+## 0.3.0
+
+- `observe`: added adaptive multi-pattern Aho-Corasick scanning inside `Redactor` (`observe.v`):
+  - Uses a zero-allocation ASCII case-insensitive linear fast path with linear-time whitespace lookahead guarding below 8 total patterns, and an immutable flat-array alphabet-compressed Aho-Corasick automaton (dense DFA up to 8M cells with sparse CSR NFA fallback and exact 3-state lookahead parity) at `>= 8` patterns — eliminating `[256]i32` by-value fields (`-gc none` safe), keeping small pattern sets allocation-free, and delivering constant `O(|text|)` scanning up to 10,000+ patterns.
+  - Added confined bounds-verified pointer loops in `is_valid_utf8` and `has_control_bytes`, dense/sparse differential oracle tests plus chunk-boundary lookahead verification (`observe_laws_test.v`), TSan concurrent reader tests (`observe_test.v`), and 1 additive DRIFT case in `.drift/contracts/observe-core.toml`.
+- `observe.meters`: added O(1) open-addressed series indexing, `O(S log S)` snapshot sorting, zero-allocation label scratch buffers, and explicit caller-owned per-worker sharded counters and histograms (`WorkerMeterShard` in `meters/shard.v`):
+  - Zero global singletons or hidden TLS: workers explicitly create (`reg.new_worker_shard()`), update (`counter_add`, `counter_inc`, `histogram_observe`), `flush()`, and idempotently `destroy()` shards.
+  - Synchronizes new series admission through `MeterRegistry` (strictly preserving `.reject` and `.overflow_bucket` with `max_metrics` reserve and bounding shard caches to admitted normal series), accumulates hot-path deltas under per-shard uncontended mutexes with escrow credit leases (re-validated on `flush()`) and strictly non-mutating 2PL preflight for exact atomic aggregate `u64` (`40213`) and `f64` (`40212`) overflow detection, linearizes live `snapshot()`/`stats()`/`heavy_hitters_snapshot()`/`close()` via strict acyclic 2PL (`MeterRegistryState.mtx -> shard_1.mtx -> ... -> shard_k.mtx`), and preserves post-close snapshots.
+  - Added unit, boundary, TSan concurrent update/scrape/close, and linearization differential oracle tests (`meters/meters_test.v`, `meters/meters_laws_test.v`) plus 6 additive DRIFT behavioural contract cases in `.drift/contracts/observe-meters.toml` (67 total cases across 5 contracts).
+- CI / Release: enabled `attach_drift_evidence: true` in `.github/workflows/release.yml` and expanded `make ext-probe` to verify `WorkerMeterShard` under both default GC and `-gc none` ASan/LSan/UBSan.
+
 ## 0.2.0
 
 - `observe.meters`: added an opt-in per-metric Space-Saving heavy-hitter diagnostic view (`HeavyHitterScope`, `HeavyHitterConfig`, `HeavyHitterEntry`, `MetricHeavyHitters`, `HeavyHitterSnapshot`, `RegistryConfig.validate()`, `HeavyHitterConfig.validate()`, and `MeterRegistry.heavy_hitters_snapshot()`):

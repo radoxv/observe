@@ -1,7 +1,7 @@
 # Module `observe.meters`
 
 Import: `import observe.meters`
-Source: `meters/meters.v`, `meters/heavy_hitters.v`
+Source: `meters/meters.v`, `meters/heavy_hitters.v`, `meters/shard.v`
 Error codes: `40200..40299`
 Runtime dependencies: `observe`, `base.errors`, `math`, `sync`, `sync.stdatomic`, `time`.
 
@@ -9,19 +9,20 @@ Runtime dependencies: `observe`, `base.errors`, `math`, `sync`, `sync.stdatomic`
 
 Bounded-cardinality metric instrumentation with zero global registry singleton:
 monotonic `u64` counters, finite `f64` gauges, explicit-bucket histograms with
-exact bin conservation, label validation/canonicalization/redaction, strict
-per-metric and global series limits (`.reject` or `.overflow_bucket`),
-registry-bound handles, deterministically sorted `MeterSnapshot`s, and an
-opt-in per-metric Space-Saving heavy-hitter diagnostic view
-(`HeavyHitterSnapshot`).
+exact bin conservation, label validation/canonicalization/redaction, O(1)
+open-addressed series indexing, explicit caller-owned per-worker sharded
+counters and histograms (`WorkerMeterShard`), strict per-metric and global
+series limits (`.reject` or `.overflow_bucket`), registry-bound handles,
+deterministically sorted `MeterSnapshot`s (`O(S log S)`), and an opt-in
+per-metric Space-Saving heavy-hitter diagnostic view (`HeavyHitterSnapshot`).
 
 ## Error Codes
 
 | Constant | Code | `base.errors.Code` | Trigger |
 |---|---|---|---|
 | `err_invalid_config` | `40201` | `.invalid_input` | Invalid bounds, `.unset` overflow policy, `.overflow_bucket` with `max_series_per_metric < 2` or `max_total_series < max_metrics`, invalid `redactor`, `replacement.len > max_label_value_bytes`, invalid `HeavyHitterConfig` (`.unset` scope, out-of-range `max_buckets`, non-positive `max_key_bytes`, `max_total_key_bytes < max_key_bytes`), `.overflow_only` paired with `.reject`, or non-zero `heavy_hitters` fields when `enable_heavy_hitters == false` |
-| `err_uninitialized` | `40202` | `.invalid_input` | Operation on zero-value or destroyed `MeterRegistry` |
-| `err_closed` | `40203` | `.closed` | Registration or observation after `close()` |
+| `err_uninitialized` | `40202` | `.invalid_input` | Operation on zero-value or destroyed `MeterRegistry` or `WorkerMeterShard` |
+| `err_closed` | `40203` | `.closed` | Registration, shard creation, observation, or shard flush after `close()` |
 | `err_invalid_name` | `40204` | `.invalid_input` | Empty, `>128`-byte, or non-Prometheus-0.0.4 (`[a-zA-Z_:][a-zA-Z0-9_:]*`) metric name, unit `>32` bytes, description `>256` bytes, or invalid UTF-8 / control bytes |
 | `err_duplicate_metric` | `40205` | `.conflict` | Metric name collides with an existing metric or generated histogram suffix (`_bucket`, `_sum`, `_count`) |
 | `err_invalid_handle` | `40206` | `.invalid_input` | Zero-value, out-of-range, or cross-registry handle |
@@ -180,21 +181,30 @@ pub:
 
 ### `MeterRegistry` (ref-counted shared handle; thread-safe `&MeterRegistry` ops)
 - `new_registry(cfg RegistryConfig) !MeterRegistry`
-- `(r &MeterRegistry) clone_handle() !MeterRegistry`
-- `(r &MeterRegistry) register_counter(name string, unit string, description string) !CounterHandle`
-- `(r &MeterRegistry) register_gauge(name string, unit string, description string) !GaugeHandle`
-- `(r &MeterRegistry) register_histogram(name string, unit string, description string, bounds []f64) !HistogramHandle`
-- `(r &MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label) !`
-- `(r &MeterRegistry) counter_inc(h CounterHandle, labels []Label) !`
-- `(r &MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) !`
-- `(r &MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) !`
-- `(r &MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels []Label) !`
-- `(r &MeterRegistry) snapshot() !MeterSnapshot` (readable even after `close()`, fails only if uninitialized/destroyed)
-- `(r &MeterRegistry) heavy_hitters_snapshot() !HeavyHitterSnapshot` (readable even after `close()`; returns `enabled: false, scope: .unset, metrics: []` when disabled)
-- `(r &MeterRegistry) stats() RegistryStats`
-- `(r &MeterRegistry) is_closed() bool`
-- `(mut r MeterRegistry) close()`
+- `(r MeterRegistry) clone_handle() !MeterRegistry`
+- `(r MeterRegistry) new_worker_shard() !WorkerMeterShard` (creates a single-owner per-worker shard linked to `r`; fails closed with `err_closed` after `close()`)
+- `(r MeterRegistry) register_counter(name string, unit string, description string) !CounterHandle`
+- `(r MeterRegistry) register_gauge(name string, unit string, description string) !GaugeHandle`
+- `(r MeterRegistry) register_histogram(name string, unit string, description string, bounds []f64) !HistogramHandle`
+- `(r MeterRegistry) counter_add(h CounterHandle, delta u64, labels []Label) !`
+- `(r MeterRegistry) counter_inc(h CounterHandle, labels []Label) !`
+- `(r MeterRegistry) gauge_set(h GaugeHandle, value f64, labels []Label) !`
+- `(r MeterRegistry) gauge_add(h GaugeHandle, delta f64, labels []Label) !`
+- `(r MeterRegistry) histogram_observe(h HistogramHandle, value f64, labels []Label) !`
+- `(r MeterRegistry) snapshot() !MeterSnapshot` (merges active shard deltas consistently; readable even after `close()`, fails only if uninitialized/destroyed)
+- `(r MeterRegistry) heavy_hitters_snapshot() !HeavyHitterSnapshot` (flushes pending shard `.all_accepted` observations; readable even after `close()`; returns `enabled: false, scope: .unset, metrics: []` when disabled)
+- `(r MeterRegistry) stats() RegistryStats` (includes pending shard observations)
+- `(r MeterRegistry) is_closed() bool`
+- `(mut r MeterRegistry) close()` (flushes and closes all active shards atomically while keeping `snapshot()` readable)
 - `(mut r MeterRegistry) destroy()`
+
+### `WorkerMeterShard` (single-owner caller-owned per-worker shard)
+- `(s WorkerMeterShard) is_valid() bool`
+- `(s WorkerMeterShard) counter_add(h CounterHandle, delta u64, labels []Label) !`
+- `(s WorkerMeterShard) counter_inc(h CounterHandle, labels []Label) !`
+- `(s WorkerMeterShard) histogram_observe(h HistogramHandle, value f64, labels []Label) !`
+- `(s WorkerMeterShard) flush() !` (merges pending deltas into owning `MeterRegistry` while keeping cached slots/leases warm; fails with `err_closed` after `close()`)
+- `(mut s WorkerMeterShard) destroy()` (idempotent; flushes any remaining deltas, returns unused credit leases, unlinks from registry, releases all heap state, and decrements registry ref-count; call after worker quiescence)
 
 ## Key Invariants
 
@@ -279,3 +289,37 @@ pub:
      - Every untracked admitted key satisfies `true_count <= min_bucket_count <= N / k`.
      - Every admitted key with `true_count > N / k` is guaranteed present in
        `entries`.
+6. **O(1) series hash index & explicit caller-owned `WorkerMeterShard`:**
+   - Each metric uses hash-filtered linear scan below 8 normal series (0 extra
+     allocations) and an append-only open-addressed hash table at `>= 8` normal
+     series for O(1) lookup, paired with `O(S log S)` in-place heapsort in
+     `snapshot()`.
+   - Each `WorkerMeterShard` is single-owner per worker thread (zero global
+     singletons or hidden TLS) and holds a ref-count on `MeterRegistryState`
+     (destroying all `MeterRegistry` handles before shards keeps backing state
+     alive until the last shard is destroyed, matching `Tracer`/`Span`). Each
+     shard pre-allocates `O(max_metrics + max_labels_per_series)` metadata
+     arrays and lazily grows local series slots/keys up to `<= max_total_series`.
+   - New series admission always synchronizes through `MeterRegistry` so
+     per-metric and global caps (`.reject` / `.overflow_bucket` with
+     `max_metrics` reserve) are strictly enforced; only admitted normal series
+     are cached in a shard's local table (bounding per-shard memory by
+     `<= max_total_series`).
+   - Hot-path counter additions and histogram observations for cached normal
+     series accumulate under the shard's own uncontended mutex using escrow
+     credit leases (counter `u64` headroom, histogram `u64` count headroom, and
+     conservative `f64` sum magnitude budget `1.0e307`, revoked and re-validated
+     against updated headroom on every `flush()`). Exhausting a lease or
+     observing extreme values runs a strictly non-mutating 2PL preflight
+     (`MeterRegistryState.mtx -> shard_1.mtx -> ... -> shard_k.mtx`), rejecting
+     aggregate `u64` overflows (`40213`) and aggregate `f64` `+/-Inf` overflows
+     (`40212`) immediately and atomically without mutating series, credits, or
+     Space-Saving heavy hitters. Because IEEE-754 `f64` addition is
+     non-associative near `max_f64`, sharded histogram sums enforce exact
+     finiteness on the deterministic registry+shard merged sum and agree with
+     sequential addition within declared tolerance for well-conditioned sums.
+   - `reg.snapshot()`, `reg.stats()`, `reg.heavy_hitters_snapshot()`, and
+     `reg.close()` acquire all active shard mutexes via 2PL
+     (`MeterRegistryState.mtx -> shard_1.mtx -> ... -> shard_k.mtx`) for a
+     single atomic linearization point across shards, and `reg.close()` flushes
+     and closes all live shards while preserving post-close snapshots.

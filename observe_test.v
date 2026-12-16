@@ -36,7 +36,7 @@ fn run_id_workers_test(gen_ref IdGeneratorRef, n_threads int, per_thread int, ou
 }
 
 fn test_version_and_constants() {
-	assert version == '0.2.0'
+	assert version == '0.3.0'
 	assert trace_id_bytes == 16
 	assert span_id_bytes == 8
 	assert traceparent_v00_len == 55
@@ -634,4 +634,158 @@ fn test_redactor_text_scanning_and_utf8_truncation() {
 		assert errors.code_of(err) == err_limit_exceeded
 		errors.destroy_error(err)
 	}
+}
+
+fn ac_read_worker(r RedactorRef, iterations int, out_ptr &int, idx int) {
+	mut hits := 0
+	for i := 0; i < iterations; i++ {
+		if r.is_sensitive_key('user_api_token_v2') {
+			hits++
+		}
+		if r.is_sensitive_text('payload {"PASSWORD"\r\n: "hunter2"}') {
+			hits++
+		}
+		if !r.is_sensitive_text('benign log route=/orders status=200') {
+			hits++
+		}
+		if r.is_sensitive_text('hdr: Bearer_raw_xyz') {
+			hits++
+		}
+		if (i & 3) == 0 {
+			s, was_red := r.sanitize_text('ok secret_pin=42', 32, .truncate) or {
+				errors.destroy_error(err)
+				panic('worker sanitize_text failed')
+			}
+			if was_red && s == '[REDACTED]' {
+				hits++
+			}
+			unsafe { s.free() }
+		}
+	}
+	unsafe {
+		mut dst := &int(out_ptr)
+		dst[idx] = hits
+	}
+}
+
+fn test_redactor_aho_corasick_crossover_and_concurrency() {
+	// Below crossover (< 8 total patterns): linear fast path (has_ac == false).
+	mut small_keys := ['secret', 'token', 'password']
+	defer {
+		unsafe { (&array(&small_keys)).free() }
+	}
+	mut small_red := new_redactor(RedactionConfig{
+		policy:          errors.RedactionPolicy{
+			sensitive_keys: small_keys
+			replacement:    '[REDACTED]'
+		}
+		max_key_bytes:   64
+		max_value_bytes: 64
+		max_input_bytes: 256
+		value_overflow:  .truncate
+	})!
+	defer {
+		small_red.destroy()
+	}
+	assert !small_red.state.has_ac
+	assert small_red.is_sensitive_key('MY_TOKEN')
+	assert small_red.is_sensitive_text('password" \t: 1')
+	assert !small_red.is_sensitive_text('password"" : 1')
+	assert !small_red.is_sensitive_text('password ": 1')
+
+	// At/above crossover (>= 8 total patterns): alphabet-compressed dense AC automaton.
+	mut big_keys := [
+		'pass',
+		'password',
+		'token',
+		'api_token',
+		'secret',
+		'secret_pin',
+		'authorization',
+		'cookie',
+		'café',
+	]
+	mut big_subs := ['Bearer_raw_', 'sk_live_']
+	defer {
+		unsafe {
+			(&array(&big_keys)).free()
+			(&array(&big_subs)).free()
+		}
+	}
+	mut big_red := new_redactor(RedactionConfig{
+		policy:                     errors.RedactionPolicy{
+			sensitive_keys: big_keys
+			replacement:    '[REDACTED]'
+		}
+		sensitive_value_substrings: big_subs
+		max_key_bytes:              64
+		max_value_bytes:            128
+		max_input_bytes:            65536
+		value_overflow:             .truncate
+	})!
+	assert big_red.state.has_ac
+	assert big_red.state.ac.dense
+
+	// Verify key vs value distinction, case-folding, UTF-8, quotes, whitespace, delimiters.
+	assert big_red.is_sensitive_key('user_api_token')
+	assert big_red.is_sensitive_key('PASS')
+	assert big_red.is_sensitive_key('my_café_key')
+	assert !big_red.is_sensitive_key('Bearer_raw_123')
+	assert !big_red.is_sensitive_key('benign_field')
+
+	assert big_red.is_sensitive_text('Bearer_raw_123')
+	assert big_red.is_sensitive_text('SK_LIVE_abc')
+	assert big_red.is_sensitive_text('password=1')
+	assert big_red.is_sensitive_text("PASS' \r\n\t: x")
+	assert big_red.is_sensitive_text('"café": 123')
+	assert !big_red.is_sensitive_text('password')
+	assert !big_red.is_sensitive_text('password""=1')
+	assert !big_red.is_sensitive_text('password "=1')
+	assert !big_red.is_sensitive_text('pass word=1')
+
+	// Adversarial long whitespace run without delimiter (linear-time check on both paths).
+	mut ws_buf := []u8{cap: 4120}
+	for b in 'password' {
+		ws_buf << b
+	}
+	for _ in 0 .. 4096 {
+		ws_buf << ` `
+	}
+	ws_buf << `x`
+	ws_text := ws_buf.bytestr()
+	unsafe { ws_buf.free() }
+	defer {
+		unsafe { ws_text.free() }
+	}
+	assert !big_red.is_sensitive_text(ws_text)
+	assert !small_red.is_sensitive_text(ws_text)
+
+	// Concurrent read-only safety via RedactorRef under TSan.
+	rref := big_red.ref()!
+	n_threads := 4
+	iters := 64
+	mut results := []int{len: n_threads, init: 0}
+	mut ths := []thread{cap: n_threads}
+	defer {
+		unsafe {
+			results.free()
+			ths.free()
+		}
+	}
+	for t := 0; t < n_threads; t++ {
+		ths << spawn ac_read_worker(rref, iters, unsafe { &results[0] }, t)
+	}
+	for t := 0; t < n_threads; t++ {
+		ths[t].wait()
+	}
+	for t := 0; t < n_threads; t++ {
+		assert results[t] == iters * 4 + (iters / 4)
+	}
+
+	// Idempotent destroy releases automaton cleanly under LSan.
+	big_red.destroy()
+	big_red.destroy()
+	assert !big_red.is_valid()
+	assert !big_red.is_sensitive_key('password')
+	assert !big_red.is_sensitive_text('password=1')
 }

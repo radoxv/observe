@@ -171,6 +171,61 @@ fn run_core_case(mut ctx drift_v.DriftContext, case_id string) ! {
 				errors.destroy_error(err)
 			}
 		}
+		'redactor_ac_multi_pattern' {
+			s1 := ctx.when_str(case_id, 'text_arg')!
+			s2 := ctx.when_str(case_id, 'text_extra')!
+			mut ac_keys := [
+				'pass',
+				'password',
+				'token',
+				'api_token',
+				'secret',
+				'secret_pin',
+				'authorization',
+				'cookie',
+				'café',
+			]
+			mut ac_subs := ['Bearer_raw_', 'sk_live_']
+			defer {
+				unsafe {
+					(&array(&ac_keys)).free()
+					(&array(&ac_subs)).free()
+				}
+			}
+			mut red := observe.new_redactor(observe.RedactionConfig{
+				policy:                     errors.RedactionPolicy{
+					sensitive_keys: ac_keys
+					replacement:    '[REDACTED]'
+				}
+				sensitive_value_substrings: ac_subs
+				max_key_bytes:              64
+				max_value_bytes:            128
+				max_input_bytes:            512
+				value_overflow:             .truncate
+			})!
+			defer {
+				red.destroy()
+			}
+			out1, red1 := red.sanitize_text(s1, 64, .truncate)!
+			defer {
+				if out1.len > 0 {
+					unsafe { out1.free() }
+				}
+			}
+			out2, red2 := red.sanitize_text(s2, 64, .truncate)!
+			defer {
+				if out2.len > 0 {
+					unsafe { out2.free() }
+				}
+			}
+			// Also verify key-vs-value distinction and UTF-8 matching under AC (>= 8 patterns).
+			extra_ok := red.is_sensitive_key('user_api_token')
+				&& red.is_sensitive_key('my_café_key') && !red.is_sensitive_key('Bearer_raw_1')
+				&& red.is_sensitive_text('hdr Bearer_raw_1') && !red.is_sensitive_text('password""=1')
+			bool_out = red1 && extra_ok
+			bool_sec = red2
+			text_out = out1.clone()
+		}
 		else {
 			return error('unsupported operation: ${op}')
 		}
@@ -215,6 +270,7 @@ fn test_observe_core_contract() ! {
 		'redactor-utf8-safe-truncation',
 		'id-generator-seeded-deterministic',
 		'id-generator-zero-seed-rejected',
+		'redactor-aho-corasick-multi-pattern-parity',
 	]
 	outcome := drift_v.run_drift_case(drift_v.RunOptions{
 		contract: 'observe-core'

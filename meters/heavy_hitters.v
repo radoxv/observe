@@ -186,23 +186,35 @@ fn hh_next_pow2_table_cap(k int) int {
 	return cap
 }
 
-// hash_sorted_labels computes a per-registry seeded 64-bit FNV-1a + SplitMix64
-// avalanche hash over validated, sorted labels using unambiguous control-byte
-// delimiters (0x00 and 0x01 are rejected from keys and values).
-fn hash_sorted_labels(sorted []Label, seed u64) u64 {
+// hash_sorted_labels_n computes a per-registry seeded 64-bit FNV-1a + SplitMix64
+// avalanche hash over the first n validated, sorted labels using unambiguous
+// control-byte delimiters (0x00 and 0x01 are rejected from keys and values).
+fn hash_sorted_labels_n(sorted []Label, n int, seed u64) u64 {
 	mut h := u64(14695981039346656037) ^ seed
-	for i := 0; i < sorted.len; i++ {
+	for i := 0; i < n; i++ {
 		k := sorted[i].key
-		for j := 0; j < k.len; j++ {
-			h ^= u64(k[j])
-			h *= u64(1099511628211)
+		klen := k.len
+		if klen > 0 {
+			unsafe {
+				kp := k.str
+				for j := 0; j < klen; j++ {
+					h ^= u64(kp[j])
+					h *= u64(1099511628211)
+				}
+			}
 		}
 		h ^= u64(0x00)
 		h *= u64(1099511628211)
 		v := sorted[i].value
-		for j := 0; j < v.len; j++ {
-			h ^= u64(v[j])
-			h *= u64(1099511628211)
+		vlen := v.len
+		if vlen > 0 {
+			unsafe {
+				vp := v.str
+				for j := 0; j < vlen; j++ {
+					h ^= u64(vp[j])
+					h *= u64(1099511628211)
+				}
+			}
 		}
 		h ^= u64(0x01)
 		h *= u64(1099511628211)
@@ -215,11 +227,15 @@ fn hash_sorted_labels(sorted []Label, seed u64) u64 {
 	return h
 }
 
-// label_tuple_bytes_bounded returns the sum of key and value UTF-8 byte lengths
-// if it is <= limit, or -1 if it exceeds limit (overflow-safe).
-fn label_tuple_bytes_bounded(sorted []Label, limit int) int {
+fn hash_sorted_labels(sorted []Label, seed u64) u64 {
+	return hash_sorted_labels_n(sorted, sorted.len, seed)
+}
+
+// label_tuple_bytes_bounded_n returns the sum of key and value UTF-8 byte lengths
+// for sorted[0..n] if it is <= limit, or -1 if it exceeds limit (overflow-safe).
+fn label_tuple_bytes_bounded_n(sorted []Label, n int, limit int) int {
 	mut total := 0
-	for i := 0; i < sorted.len; i++ {
+	for i := 0; i < n; i++ {
 		klen := sorted[i].key.len
 		if klen > limit - total {
 			return -1
@@ -232,6 +248,46 @@ fn label_tuple_bytes_bounded(sorted []Label, limit int) int {
 		total += vlen
 	}
 	return total
+}
+
+fn label_entry_tuple_bytes_bounded(entries []LabelEntry, limit int) int {
+	mut total := 0
+	for i := 0; i < entries.len; i++ {
+		klen := entries[i].key.len
+		if klen > limit - total {
+			return -1
+		}
+		total += klen
+		vlen := entries[i].value.len
+		if vlen > limit - total {
+			return -1
+		}
+		total += vlen
+	}
+	return total
+}
+
+fn label_entries_match(a []LabelEntry, b []LabelEntry) bool {
+	if a.len != b.len {
+		return false
+	}
+	for i := 0; i < a.len; i++ {
+		if a[i].key != b[i].key || a[i].value != b[i].value {
+			return false
+		}
+	}
+	return true
+}
+
+fn clone_existing_label_entries(src []LabelEntry) []LabelEntry {
+	mut out := []LabelEntry{cap: src.len}
+	for i := 0; i < src.len; i++ {
+		out << LabelEntry{
+			key:   clone_str(src[i].key)
+			value: clone_str(src[i].value)
+		}
+	}
+	return out
 }
 
 // hh_bucket_less orders the min-heap by smallest count_est first, breaking ties
@@ -290,7 +346,7 @@ fn hh_heap_sift_down(mut hh HeavyHitterState, start int) {
 	}
 }
 
-fn hh_ht_lookup(hh &HeavyHitterState, h u64, sorted []Label) int {
+fn hh_ht_lookup_n(hh &HeavyHitterState, h u64, sorted []Label, n int) int {
 	if hh.ht.len == 0 {
 		return -1
 	}
@@ -298,7 +354,27 @@ fn hh_ht_lookup(hh &HeavyHitterState, h u64, sorted []Label) int {
 	mut pos := int(h & u64(mask))
 	for hh.ht[pos] != -1 {
 		sid := hh.ht[pos]
-		if hh.slots[sid].key_hash == h && labels_match(hh.slots[sid].labels, sorted) {
+		if hh.slots[sid].key_hash == h && labels_match_n(hh.slots[sid].labels, sorted, n) {
+			return sid
+		}
+		pos = (pos + 1) & mask
+	}
+	return -1
+}
+
+fn hh_ht_lookup(hh &HeavyHitterState, h u64, sorted []Label) int {
+	return hh_ht_lookup_n(hh, h, sorted, sorted.len)
+}
+
+fn hh_ht_lookup_entries(hh &HeavyHitterState, h u64, entries []LabelEntry) int {
+	if hh.ht.len == 0 {
+		return -1
+	}
+	mask := hh.ht.len - 1
+	mut pos := int(h & u64(mask))
+	for hh.ht[pos] != -1 {
+		sid := hh.ht[pos]
+		if hh.slots[sid].key_hash == h && label_entries_match(hh.slots[sid].labels, entries) {
 			return sid
 		}
 		pos = (pos + 1) & mask
@@ -354,18 +430,18 @@ fn hh_ensure_init(mut hh HeavyHitterState, k int) {
 	hh.ht = []int{len: hh_next_pow2_table_cap(k), init: -1}
 }
 
-fn hh_observe_with_hash(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted []Label, h u64) {
+fn hh_observe_with_hash_n(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted []Label, n int, h u64) {
 	if hh.tracked_observations == max_u64_val {
 		return
 	}
-	hit_sid := hh_ht_lookup(&hh, h, sorted)
+	hit_sid := hh_ht_lookup_n(&hh, h, sorted, n)
 	if hit_sid >= 0 {
 		hh.slots[hit_sid].count_est++
 		hh_heap_sift_down(mut hh, hh.slots[hit_sid].heap_pos)
 		hh.tracked_observations++
 		return
 	}
-	key_bytes := label_tuple_bytes_bounded(sorted, cfg.max_key_bytes)
+	key_bytes := label_tuple_bytes_bounded_n(sorted, n, cfg.max_key_bytes)
 	if key_bytes < 0 {
 		if hh.dropped_oversized_keys < max_u64_val {
 			hh.dropped_oversized_keys++
@@ -383,7 +459,7 @@ fn hh_observe_with_hash(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted [
 		sid := hh.slots.len
 		hh.next_seq++
 		hh.slots << HeavyHitterBucket{
-			labels:    clone_label_entries(sorted)
+			labels:    clone_label_entries_n(sorted, n)
 			key_hash:  h
 			count_est: 1
 			error:     0
@@ -411,7 +487,7 @@ fn hh_observe_with_hash(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted [
 	free_label_entries(mut hh.slots[min_sid].labels)
 	min_count := hh.slots[min_sid].count_est
 	hh.next_seq++
-	hh.slots[min_sid].labels = clone_label_entries(sorted)
+	hh.slots[min_sid].labels = clone_label_entries_n(sorted, n)
 	hh.slots[min_sid].key_hash = h
 	hh.slots[min_sid].error = min_count
 	hh.slots[min_sid].count_est = min_count + 1
@@ -423,18 +499,97 @@ fn hh_observe_with_hash(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted [
 	hh.tracked_observations++
 }
 
-fn hh_observe(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted []Label, seed u64) {
-	hh_observe_with_hash(mut hh, cfg, sorted, hash_sorted_labels(sorted, seed))
+fn hh_observe_with_hash(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted []Label, h u64) {
+	hh_observe_with_hash_n(mut hh, cfg, sorted, sorted.len, h)
 }
 
-fn maybe_record_heavy_hitter(mut hh HeavyHitterState, cfg RegistryConfig, sorted []Label, is_overflow bool, seed u64) {
+fn hh_observe(mut hh HeavyHitterState, cfg HeavyHitterConfig, sorted []Label, seed u64) {
+	hh_observe_with_hash_n(mut hh, cfg, sorted, sorted.len, hash_sorted_labels(sorted, seed))
+}
+
+fn hh_sat_add_u64(cur u64, delta u64) u64 {
+	if cur > max_u64_val - delta {
+		return max_u64_val
+	}
+	return cur + delta
+}
+
+// hh_observe_entries_weighted applies weight consecutive unit observations of
+// canonical LabelEntry tuple entries in O(log k), preserving exact Space-Saving
+// state and u64 saturation bounds.
+fn hh_observe_entries_weighted(mut hh HeavyHitterState, cfg HeavyHitterConfig, entries []LabelEntry, h u64, weight u64) {
+	if weight == 0 || hh.tracked_observations == max_u64_val {
+		return
+	}
+	avail := max_u64_val - hh.tracked_observations
+	eff_w := if weight > avail { avail } else { weight }
+	hit_sid := hh_ht_lookup_entries(&hh, h, entries)
+	if hit_sid >= 0 {
+		hh.slots[hit_sid].count_est += eff_w
+		hh_heap_sift_down(mut hh, hh.slots[hit_sid].heap_pos)
+		hh.tracked_observations += eff_w
+		return
+	}
+	key_bytes := label_entry_tuple_bytes_bounded(entries, cfg.max_key_bytes)
+	if key_bytes < 0 {
+		hh.dropped_oversized_keys = hh_sat_add_u64(hh.dropped_oversized_keys, weight)
+		return
+	}
+	if hh.slots.len < cfg.max_buckets {
+		if key_bytes > cfg.max_total_key_bytes - hh.total_key_bytes {
+			hh.dropped_byte_budget = hh_sat_add_u64(hh.dropped_byte_budget, weight)
+			return
+		}
+		hh_ensure_init(mut hh, cfg.max_buckets)
+		sid := hh.slots.len
+		hh.next_seq++
+		hh.slots << HeavyHitterBucket{
+			labels:    clone_existing_label_entries(entries)
+			key_hash:  h
+			count_est: eff_w
+			error:     0
+			seq:       hh.next_seq
+			key_bytes: key_bytes
+			heap_pos:  sid
+		}
+		hh.heap << sid
+		hh_heap_sift_up(mut hh, sid)
+		hh_ht_insert(mut hh, h, sid)
+		hh.total_key_bytes += key_bytes
+		hh.tracked_observations += eff_w
+		return
+	}
+	min_sid := hh.heap[0]
+	old_bytes := hh.slots[min_sid].key_bytes
+	base_bytes := hh.total_key_bytes - old_bytes
+	if key_bytes > cfg.max_total_key_bytes - base_bytes {
+		hh.dropped_byte_budget = hh_sat_add_u64(hh.dropped_byte_budget, weight)
+		return
+	}
+	hh_ht_delete(mut hh, hh.slots[min_sid].key_hash, min_sid)
+	free_label_entries(mut hh.slots[min_sid].labels)
+	min_count := hh.slots[min_sid].count_est
+	hh.next_seq++
+	hh.slots[min_sid].labels = clone_existing_label_entries(entries)
+	hh.slots[min_sid].key_hash = h
+	hh.slots[min_sid].error = min_count
+	hh.slots[min_sid].count_est = min_count + eff_w
+	hh.slots[min_sid].seq = hh.next_seq
+	hh.slots[min_sid].key_bytes = key_bytes
+	hh.total_key_bytes = base_bytes + key_bytes
+	hh_ht_insert(mut hh, h, min_sid)
+	hh_heap_sift_down(mut hh, 0)
+	hh.tracked_observations += eff_w
+}
+
+fn maybe_record_heavy_hitter_n(mut hh HeavyHitterState, cfg RegistryConfig, sorted []Label, n int, h u64, is_overflow bool) {
 	if !cfg.enable_heavy_hitters {
 		return
 	}
 	if cfg.heavy_hitters.scope == .overflow_only && !is_overflow {
 		return
 	}
-	hh_observe(mut hh, cfg.heavy_hitters, sorted, seed)
+	hh_observe_with_hash_n(mut hh, cfg.heavy_hitters, sorted, n, h)
 }
 
 // hh_entry_order_before orders snapshot entries by count_est descending,
@@ -589,6 +744,9 @@ pub fn (r MeterRegistry) heavy_hitters_snapshot() !HeavyHitterSnapshot {
 			enabled: false
 			scope:   .unset
 		}
+	}
+	if st.cfg.heavy_hitters.scope == .all_accepted && st.shards_head != unsafe { nil } {
+		flush_shards_heavy_hitters_locked(mut st)
 	}
 	scope := st.cfg.heavy_hitters.scope
 	mut metrics_out := []MetricHeavyHitters{cap: st.metrics.len}

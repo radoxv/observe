@@ -10,9 +10,9 @@ design intent; approved DRIFT contracts define verified behaviour.
 
 | Contract ID | Surface | `bind.code` scope | Cases |
 |---|---|---|---|
-| `observe-core` | `observe` | `observe.v`, `observe_test.v`, `observe_laws_test.v` | 11 |
+| `observe-core` | `observe` | `observe.v`, `observe_test.v`, `observe_laws_test.v` | 12 |
 | `observe-logs` | `observe.logs` | `logs/**` | 11 |
-| `observe-meters` | `observe.meters` | `meters/**` | 16 |
+| `observe-meters` | `observe.meters` | `meters/**` | 22 |
 | `observe-traces` | `observe.traces` | `traces/**` | 11 |
 | `observe-sinks` | `observe.sinks` | `sinks/**` | 11 |
 
@@ -38,6 +38,7 @@ observed results into the `observe-api@1` profile fields:
 | `redactor_utf8_trunc` | `int_limit` (`max_value_bytes`) | Sanitize multi-byte UTF-8 `'café-🚀-end'` under `.truncate`: `bool_output = observe.is_valid_utf8(out)`, `int_output = out.len` (largest valid UTF-8 prefix `<= int_limit`) |
 | `id_gen_determinism` | `int_input` (seed) | Create two `IdGenerator`s with `u64(int_input)`, compare first `TraceId` & `SpanId`: `bool_output = tid1.equals(tid2) && tid1.is_valid()`, `bool_secondary = sid1.equals(sid2) && sid1.is_valid()` |
 | `id_gen_zero_seed` | none | Call `observe.new_id_generator(0)`: expects `ok = false`, `error_code = "40001"`, `category = "invalid_input"` |
+| `redactor_ac_multi_pattern` | `text_arg` (quoted/multiline JSON secret), `text_extra` (benign text) | Build a `Redactor` with 9 sensitive keys + 2 value substrings (`>= 8` patterns, activating the dense Aho-Corasick automaton), sanitize both texts, and verify key-vs-value/UTF-8/double-quote parity: `bool_output = redacted_1 && extra_ac_checks`, `bool_secondary = redacted_2`, `text_output = out_1` |
 
 ### `observe-logs` (`tools/drift/tests/observe_logs_drift_test.v`)
 
@@ -75,6 +76,12 @@ observed results into the `observe-api@1` profile fields:
 | `meters_hh_overflow_only_redacted` | `int_limit` (`k`), `int_input` (overflow observations) | Under `.overflow_bucket` + `.overflow_only`, stream hot key, distinct secret values under `api_token`, and cold tail keys: `int_output = exact series.len` (`2`), `bool_output = exact_overflow_and_space_saving_bounds_ok`, `bool_secondary = no_secret_leak_and_redacted_collapsed`, `text_output = "[REDACTED]"` |
 | `meters_hh_all_accepted_bounds` | `int_limit` (`k`), `int_input` (accepted observations) | Under `.reject` + `.all_accepted`, stream `int_input` accepted calls plus rejected calls (cardinality `.reject`, reserved label, `u64` overflow): `int_output = tracked_observations`, `bool_output = exact_oracle_bounds_ok`, `bool_secondary = rejected_calls_isolated` |
 | `meters_hh_key_byte_caps` | `int_limit` (`max_key_bytes`), `int_arg` (`max_total_key_bytes`) | Stream 2 admitted keys, 1 oversized key (`> max_key_bytes`), and 1 key exceeding aggregate budget (`> max_total_key_bytes`): `int_output = tracked_observations`, `int_secondary = dropped_oversized_keys`, `int_tertiary = dropped_byte_budget`, `bool_output = byte_cap_held_and_exact_total_conserved` |
+| `meters_shard_merge_parity` | `int_input`, `int_arg`, `samples` (`[5, 10, 25, 100]`) | Accumulate permuted-label counter adds and histogram samples across 2 `WorkerMeterShard`s, inspect live `snapshot()` before flush, flush, close, and re-check post-close `snapshot()` (including `hist_sum`, `hist_buckets`, and `total_observations`): `int_output = counter_val`, `int_secondary = hist_count`, `int_tertiary = stats.total_observations`, `items = hist_buckets`, `bool_output = post_close_snapshot_matches` |
+| `meters_shard_cardinality_caps` | `int_limit`, `int_input` | Drive 2 shards against `.overflow_bucket` (with `max_metrics` reserve) and `.reject`: `int_output = overflow total_series`, `int_secondary = conserved counter sum`, `int_tertiary = reject cardinality_rejections`, `bool_output = reject_40209_and_cap_held` |
+| `meters_shard_u64_overflow` | none | Drive 2 shards where neither shard's local delta wraps `u64`, yet their aggregate exceeds `max_u64`: `ok = false`, `error_code = "40213"`, `category = "limit_exceeded"`, `bool_output = snapshot_value_unchanged` |
+| `meters_shard_hist_sum_inf` | none | Observe `1.0e308` on shard 1 then `1.0e308` on shard 2: `ok = false`, `error_code = "40212"`, `category = "invalid_input"`, `int_output = hist_count` (`1`), `bool_output = hist_sum_unchanged` |
+| `meters_shard_cross_registry` | none | Use a `reg2` handle on a `reg1` `WorkerMeterShard` (plus zero-value shard `40202` check): `ok = false`, `error_code = "40206"`, `category = "invalid_input"`, `bool_output = zero_40202_and_zero_observations` |
+| `meters_shard_closed` | none | Close `reg1`, verify `new_worker_shard`/`flush`/`counter_inc` fail with `40203`, and verify post-close `snapshot()` readability: `ok = false`, `error_code = "40203"`, `category = "closed"`, `bool_output = aux_closed_checks_ok`, `bool_secondary = post_close_snapshot_readable` |
 
 ### `observe-traces` (`tools/drift/tests/observe_traces_drift_test.v`)
 

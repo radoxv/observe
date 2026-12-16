@@ -359,3 +359,378 @@ fn test_law_id_generator_determinism_and_uniqueness() {
 		}
 	}
 }
+
+// Independent reference oracle for AD-01: naive byte-by-byte linear scan,
+// sharing zero code with observe's fast linear or Aho-Corasick implementations.
+fn oracle_fold_ascii(b u8) u8 {
+	if b >= 65 && b <= 90 {
+		return b + 32
+	}
+	return b
+}
+
+fn oracle_eq_ci(s string, pos int, pat string) bool {
+	if pos < 0 || pos + pat.len > s.len {
+		return false
+	}
+	for j := 0; j < pat.len; j++ {
+		if oracle_fold_ascii(s[pos + j]) != oracle_fold_ascii(pat[j]) {
+			return false
+		}
+	}
+	return true
+}
+
+fn oracle_sensitive_key(keys []string, key string) bool {
+	for pat in keys {
+		if pat == '' || pat.len > key.len {
+			continue
+		}
+		for i := 0; i <= key.len - pat.len; i++ {
+			if oracle_eq_ci(key, i, pat) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+fn oracle_sensitive_text(keys []string, subs []string, text string) bool {
+	for sub in subs {
+		if sub == '' || sub.len > text.len {
+			continue
+		}
+		for i := 0; i <= text.len - sub.len; i++ {
+			if oracle_eq_ci(text, i, sub) {
+				return true
+			}
+		}
+	}
+	for pat in keys {
+		if pat == '' || pat.len >= text.len {
+			continue
+		}
+		for i := 0; i <= text.len - pat.len - 1; i++ {
+			if oracle_eq_ci(text, i, pat) {
+				mut p := i + pat.len
+				if p < text.len && (text[p] == `"` || text[p] == `'`) {
+					p++
+				}
+				for p < text.len
+					&& (text[p] == ` ` || text[p] == `\t` || text[p] == `\r` || text[p] == `\n`) {
+					p++
+				}
+				if p < text.len && (text[p] == `=` || text[p] == `:`) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+struct AcTextCursor {
+mut:
+	state        i32
+	pending_kv   u8
+	matched_key  bool
+	matched_text bool
+}
+
+fn ac_feed_chunk(ac &AcAutomaton, mut cur AcTextCursor, chunk string) {
+	if chunk == '' || ac.num_states <= 0 || ac.byte_to_class.len < 256
+		|| ac.out_flags.len < ac.num_states {
+		return
+	}
+	if cur.matched_key && cur.matched_text {
+		return
+	}
+	mut state := cur.state
+	mut pending := cur.pending_kv
+	mut mkey := cur.matched_key
+	mut mtext := cur.matched_text
+	if ac.dense {
+		stride := ac.num_classes
+		if stride <= 0 || ac.trans.len < ac.num_states * stride {
+			return
+		}
+		unsafe {
+			tptr := chunk.str
+			b2c := &u8(ac.byte_to_class.data)
+			trans := &i32(ac.trans.data)
+			flags := &u8(ac.out_flags.data)
+			clen := chunk.len
+			for i := 0; i < clen; i++ {
+				b := tptr[i]
+				if !mtext && pending != 0 {
+					if b == `=` || b == `:` {
+						mtext = true
+					} else if b == `"` || b == `'` {
+						pending = if pending == 1 { u8(2) } else { u8(0) }
+					} else if is_kv_ws(b) {
+						pending = 2
+					} else {
+						pending = 0
+					}
+				}
+				cls := b2c[b]
+				state = trans[int(state) * stride + int(cls)]
+				fl := flags[state]
+				if (fl & ac_flag_sub) != 0 {
+					mtext = true
+				}
+				if (fl & ac_flag_key) != 0 {
+					mkey = true
+					pending = 1
+				}
+				if mkey && mtext {
+					break
+				}
+			}
+		}
+	} else {
+		for i := 0; i < chunk.len; i++ {
+			b := chunk[i]
+			if !mtext && pending != 0 {
+				if b == `=` || b == `:` {
+					mtext = true
+				} else if b == `"` || b == `'` {
+					pending = if pending == 1 { u8(2) } else { u8(0) }
+				} else if is_kv_ws(b) {
+					pending = 2
+				} else {
+					pending = 0
+				}
+			}
+			cls := ac.byte_to_class[b]
+			state = ac_step_sparse(ac, state, cls)
+			fl := ac.out_flags[state]
+			if (fl & ac_flag_sub) != 0 {
+				mtext = true
+			}
+			if (fl & ac_flag_key) != 0 {
+				mkey = true
+				pending = 1
+			}
+			if mkey && mtext {
+				break
+			}
+		}
+	}
+	cur.state = state
+	cur.pending_kv = pending
+	cur.matched_key = mkey
+	cur.matched_text = mtext
+}
+
+fn copy_sub_owned(s string, start int, end int) string {
+	n := end - start
+	if n <= 0 {
+		return ''
+	}
+	mut buf := []u8{cap: n}
+	for i := start; i < end; i++ {
+		buf << s[i]
+	}
+	res := buf.bytestr()
+	unsafe { buf.free() }
+	return res
+}
+
+fn verify_chunked_ac(ac &AcAutomaton, text string, want_key bool, want_text bool, mut rng LawRng, tag int) {
+	// 1-byte chunks (maximal boundary stress)
+	mut cur1 := AcTextCursor{}
+	for i := 0; i < text.len; i++ {
+		chunk := copy_sub_owned(text, i, i + 1)
+		ac_feed_chunk(ac, mut cur1, chunk)
+		unsafe { chunk.free() }
+	}
+	assert cur1.matched_key == want_key, '1-byte chunk key mismatch tag=${tag}'
+	assert cur1.matched_text == want_text, '1-byte chunk text mismatch tag=${tag}'
+
+	// Random variable-size chunks (including 0-byte chunks)
+	mut cur_r := AcTextCursor{}
+	mut pos := 0
+	for pos < text.len {
+		step := int(rng.next() % 5)
+		end := if pos + step > text.len { text.len } else { pos + step }
+		if end == pos {
+			ac_feed_chunk(ac, mut cur_r, '')
+			chunk := copy_sub_owned(text, pos, pos + 1)
+			ac_feed_chunk(ac, mut cur_r, chunk)
+			unsafe { chunk.free() }
+			pos++
+		} else {
+			chunk := copy_sub_owned(text, pos, end)
+			ac_feed_chunk(ac, mut cur_r, chunk)
+			unsafe { chunk.free() }
+			pos = end
+		}
+	}
+	assert cur_r.matched_key == want_key, 'rand chunk key mismatch tag=${tag}'
+	assert cur_r.matched_text == want_text, 'rand chunk text mismatch tag=${tag}'
+}
+
+fn test_law_aho_corasick_differential_oracle() {
+	seed := u64(0x51a0c0de12345678)
+	mut rng := LawRng{
+		s: seed
+	}
+
+	// Overlapping, nested, quote/ws/delim-ending, duplicate, shared key+sub, and UTF-8 patterns.
+	mut keys := [
+		'a',
+		'aa',
+		'ab',
+		'ba',
+		'a"',
+		'a ',
+		'a=',
+		'pass',
+		'password',
+		'token',
+		'api_token',
+		'café',
+		'shared_pat',
+		'pass',
+	]
+	mut subs := [
+		'bearer ',
+		'bypass',
+		'shared_pat',
+		'🚀secret',
+	]
+	defer {
+		unsafe {
+			(&array(&keys)).free()
+			(&array(&subs)).free()
+		}
+	}
+
+	mut red := new_redactor(RedactionConfig{
+		policy:                     errors.RedactionPolicy{
+			sensitive_keys: keys
+			replacement:    '[REDACTED]'
+		}
+		sensitive_value_substrings: subs
+		max_key_bytes:              128
+		max_value_bytes:            256
+		max_input_bytes:            1024
+		value_overflow:             .truncate
+	})!
+	defer {
+		red.destroy()
+	}
+	assert red.state.has_ac
+	assert red.state.ac.dense
+
+	// Also build a forced sparse CSR automaton from the exact same pattern set.
+	mut sparse_ac, sparse_ok := ac_build_with_limit(keys, subs, 0)
+	defer {
+		sparse_ac.destroy()
+	}
+	assert sparse_ok
+	assert !sparse_ac.dense
+
+	// Targeted adversarial edge-case corpus.
+	mut corpus := [
+		'',
+		'a',
+		'a=',
+		'a:',
+		'a"=1',
+		"a'=1",
+		'a""=1',
+		'a " = 1',
+		'a   \t\r\n  :x',
+		'a==',
+		'aa""=1',
+		'password',
+		'PASSWORD=x',
+		'pass word=x',
+		'bypass',
+		'BYPASS',
+		'bearer token',
+		'café":1',
+		'café""=1',
+		'prefix 🚀secret suffix',
+		'shared_pat',
+		'zzzzzzzzzz',
+		'a   "   = 1',
+		'a   x   = 1',
+	]
+	defer {
+		unsafe { (&array(&corpus)).free() }
+	}
+	for idx := 0; idx < corpus.len; idx++ {
+		txt := corpus[idx]
+		want_k := oracle_sensitive_key(keys, txt)
+		want_t := oracle_sensitive_text(keys, subs, txt)
+		assert red.is_sensitive_key(txt) == want_k, 'seed=${seed} corpus key idx=${idx}'
+		assert red.is_sensitive_text(txt) == want_t, 'seed=${seed} corpus text idx=${idx}'
+		assert ac_is_sensitive_key(&sparse_ac, txt) == want_k, 'seed=${seed} sparse key idx=${idx}'
+		assert ac_is_sensitive_text(&sparse_ac, txt) == want_t, 'seed=${seed} sparse text idx=${idx}'
+		verify_chunked_ac(&red.state.ac, txt, want_k, want_t, mut rng, idx)
+		verify_chunked_ac(&sparse_ac, txt, want_k, want_t, mut rng, 1000 + idx)
+	}
+
+	// Small-pattern (< crossover) Redactor differential check including whitespace-only
+	// overlapping patterns that directly stress fail_ws_end in has_kv_pattern_linear.
+	mut small_keys := [' ', '  ', ' \t', 'a"', 'pass']
+	mut small_subs := ['bearer ', '🚀secret']
+	defer {
+		unsafe {
+			(&array(&small_keys)).free()
+			(&array(&small_subs)).free()
+		}
+	}
+	mut small_red := new_redactor(RedactionConfig{
+		policy:                     errors.RedactionPolicy{
+			sensitive_keys: small_keys
+			replacement:    '[REDACTED]'
+		}
+		sensitive_value_substrings: small_subs
+		max_key_bytes:              128
+		max_value_bytes:            256
+		max_input_bytes:            1024
+		value_overflow:             .truncate
+	})!
+	defer {
+		small_red.destroy()
+	}
+	assert !small_red.state.has_ac
+
+	// Pinned-seed randomized fuzz across an adversarial alphabet (including quotes, ws, delims, UTF-8).
+	alphabet := 'aAbBpPsSwWoOrRdDtTkKnN"\' \t\r\n=:xyz_'
+	for iter := 0; iter < 300; iter++ {
+		tlen := int(rng.next() % 48)
+		mut buf := []u8{cap: tlen + 8}
+		for _ in 0 .. tlen {
+			if (rng.next() % 23) == 0 {
+				// Inject multi-byte UTF-8 'é' (0xc3 0xa9)
+				buf << u8(0xc3)
+				buf << u8(0xa9)
+			} else {
+				buf << alphabet[int(rng.next() % u64(alphabet.len))]
+			}
+		}
+		txt := buf.bytestr()
+		unsafe { buf.free() }
+		want_k := oracle_sensitive_key(keys, txt)
+		want_t := oracle_sensitive_text(keys, subs, txt)
+		assert red.is_sensitive_key(txt) == want_k, 'seed=${seed} fuzz dense key iter=${iter}'
+		assert red.is_sensitive_text(txt) == want_t, 'seed=${seed} fuzz dense text iter=${iter}'
+		assert ac_is_sensitive_key(&sparse_ac, txt) == want_k, 'seed=${seed} fuzz sparse key iter=${iter}'
+		assert ac_is_sensitive_text(&sparse_ac, txt) == want_t, 'seed=${seed} fuzz sparse text iter=${iter}'
+		if iter < 60 {
+			verify_chunked_ac(&red.state.ac, txt, want_k, want_t, mut rng, 2000 + iter)
+			verify_chunked_ac(&sparse_ac, txt, want_k, want_t, mut rng, 3000 + iter)
+		}
+
+		want_sk := oracle_sensitive_key(small_keys, txt)
+		want_st := oracle_sensitive_text(small_keys, small_subs, txt)
+		assert small_red.is_sensitive_key(txt) == want_sk, 'seed=${seed} fuzz linear key iter=${iter}'
+		assert small_red.is_sensitive_text(txt) == want_st, 'seed=${seed} fuzz linear text iter=${iter}'
+		unsafe { txt.free() }
+	}
+}

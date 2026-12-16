@@ -7,7 +7,7 @@ Runtime dependencies: `base.errors`, `base.clock`, `base.context`, `math`, `sync
 
 ## Responsibility
 
-Root Layer-0 module providing `observe.version` (`'0.2.0'`) and shared
+Root Layer-0 module providing `observe.version` (`'0.3.0'`) and shared
 observability primitives reused across `logs`, `meters`, `traces`, and `sinks`
 without circular imports or global singletons:
 - `ClockRef`: zero-boxing borrowed wall (`base.clock.Timestamp`) + monotonic
@@ -38,7 +38,7 @@ without circular imports or global singletons:
 ## Public API
 
 ### Constants & Enums
-- `pub const version = '0.2.0'`
+- `pub const version = '0.3.0'`
 - `pub const trace_id_bytes = 16`
 - `pub const span_id_bytes = 8`
 - `pub const traceparent_v00_len = 55`
@@ -147,12 +147,20 @@ pub:
    discards ALL caller-supplied payloads (strings and all scalar slots) and
    produces canonical `Attr{ kind: .redacted, s: replacement }` with zeroed
    inactive slots. Ordinary kinds also zero all inactive slots.
-3. **Unified bounded pre-truncation scanning:** Inputs longer than
-   `max_input_bytes` fail closed with `err_limit_exceeded` before scanning.
-   Otherwise `is_sensitive_text` scans the entire string across all occurrences
-   BEFORE UTF-8-safe truncation. When `max_bytes < replacement.len` on a
-   matched string, `sanitize_text` / `sanitize_attr` fails closed with
-   `err_limit_exceeded` (`40004`).
+3. **Unified bounded pre-truncation scanning & adaptive Aho-Corasick:**
+   Inputs longer than `max_input_bytes` fail closed with `err_limit_exceeded`
+   before scanning. Otherwise `is_sensitive_text` scans the entire string across
+   all occurrences BEFORE UTF-8-safe truncation. Internally, `Redactor` uses a
+   zero-allocation ASCII case-insensitive linear scanner with linear-time
+   whitespace lookahead guarding when `sensitive_keys.len +
+   sensitive_value_substrings.len < 8`, and compiles an immutable flat-array
+   alphabet-compressed Aho-Corasick automaton (dense DFA capped at 8M `i32`
+   cells ≈ 32 MiB per `Redactor`, sparse CSR NFA fallback above that, with an
+   exact 3-state lookahead machine) when total patterns `>= 8`, delivering
+   O(`|text|`) scanning independent of pattern count with 100% bit-for-bit
+   verdict parity. When `max_bytes < replacement.len` on a matched string,
+   `sanitize_text` / `sanitize_attr` fails closed with `err_limit_exceeded`
+   (`40004`).
 4. **Zero global state:** `IdGenerator` holds explicit mutex-protected
    SplitMix64 state; `Redactor` owns cloned policy patterns and is immutable
    after construction.

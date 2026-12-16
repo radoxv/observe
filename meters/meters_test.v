@@ -3,6 +3,7 @@ module meters
 import base.errors
 import math
 import observe
+import sync.stdatomic
 
 fn make_test_redactor() !observe.Redactor {
 	mut keys := ['secret', 'token', 'password']
@@ -1843,4 +1844,976 @@ fn test_heavy_hitters_internal_ht_heap_and_saturation() {
 	hh_observe(mut hh1, cfg1, l_huge, 1)
 	assert hh1.dropped_oversized_keys == max_u64_val
 	assert hh1.tracked_observations == 4
+}
+
+fn make_series_val(i int) string {
+	mut buf := []u8{cap: 12}
+	buf << `s`
+	buf << `_`
+	mut x := i
+	for _ in 0 .. 4 {
+		buf << u8(`a` + (x % 26))
+		x /= 26
+	}
+	s := buf.bytestr()
+	unsafe { buf.free() }
+	return s
+}
+
+fn test_series_hash_index_growth_and_exact_lookup() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut reg := new_registry(RegistryConfig{
+		max_metrics:           4
+		max_series_per_metric: 128
+		max_total_series:      256
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+	})!
+	defer {
+		reg.destroy()
+	}
+	c := reg.register_counter('indexed_total', '1', 'hash indexed counter')!
+	mut lbl_a := [
+		Label{
+			key:   'route'
+			value: ''
+		},
+		Label{
+			key:   'method'
+			value: 'GET'
+		},
+	]
+	mut lbl_b := [
+		Label{
+			key:   'method'
+			value: 'GET'
+		},
+		Label{
+			key:   'route'
+			value: ''
+		},
+	]
+	defer {
+		unsafe {
+			lbl_a.free()
+			lbl_b.free()
+		}
+	}
+	// Admit 80 distinct series (crosses threshold 8 and hash resizes 32 -> 64 -> 128 -> 256).
+	for i := 0; i < 80; i++ {
+		sv := make_series_val(i)
+		lbl_a[0] = Label{
+			key:   'route'
+			value: sv
+		}
+		lbl_b[1] = Label{
+			key:   'route'
+			value: sv
+		}
+		reg.counter_add(c, u64(i + 1), lbl_a)!
+		reg.counter_add(c, 10, lbl_b)!
+		unsafe { sv.free() }
+	}
+	assert reg.state.metrics[0].series_ht.len >= 128
+	assert reg.stats().total_series == 80
+	assert reg.stats().total_observations == 160
+	mut snap := reg.snapshot()!
+	defer {
+		snap.destroy()
+	}
+	assert snap.metrics[0].series.len == 80
+	mut total := u64(0)
+	for sr in snap.metrics[0].series {
+		total += sr.counter_val
+	}
+	// sum_{i=0..79} (i + 1 + 10) = 3240 + 800 = 4040
+	assert total == 4040
+}
+
+fn test_worker_shard_lifecycle_and_fail_closed() {
+	mut zero_s := WorkerMeterShard{}
+	assert !zero_s.is_valid()
+	if _ := zero_s.counter_add(CounterHandle{}, 1, []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := zero_s.histogram_observe(HistogramHandle{}, 1.0, []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	if _ := zero_s.flush() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+	zero_s.destroy()
+
+	zero_reg := MeterRegistry{}
+	if _ := zero_reg.new_worker_shard() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_uninitialized
+		errors.destroy_error(err)
+	}
+
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut reg1 := new_registry(RegistryConfig{
+		max_metrics:           4
+		max_series_per_metric: 8
+		max_total_series:      16
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+	})!
+	mut reg2 := new_registry(RegistryConfig{
+		max_metrics:           4
+		max_series_per_metric: 8
+		max_total_series:      16
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+	})!
+	defer {
+		reg2.destroy()
+	}
+
+	c1 := reg1.register_counter('c1', '1', '')!
+	mut b1 := [10.0, 50.0]
+	defer {
+		unsafe { b1.free() }
+	}
+	h1 := reg1.register_histogram('h1', 'ms', '', b1)!
+	c2 := reg2.register_counter('c2', '1', '')!
+	h2 := reg2.register_histogram('h2', 'ms', '', b1)!
+
+	mut s1 := reg1.new_worker_shard()!
+	assert s1.is_valid()
+	s1.counter_inc(c1, []Label{})!
+	s1.histogram_observe(h1, 5.0, []Label{})!
+
+	// Cross-registry handles rejected with 40206.
+	if _ := s1.counter_add(c2, 1, []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_handle
+		errors.destroy_error(err)
+	}
+	if _ := s1.histogram_observe(h2, 1.0, []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_handle
+		errors.destroy_error(err)
+	}
+
+	// Reserved __*, histogram le, duplicate label, and NaN/Inf fail closed atomically.
+	mut bad_res := [Label{
+		key:   '__internal'
+		value: '1'
+	}]
+	mut bad_le := [Label{
+		key:   'le'
+		value: '10'
+	}]
+	mut bad_dup := [Label{
+		key:   'k'
+		value: '1'
+	}, Label{
+		key:   'k'
+		value: '2'
+	}]
+	defer {
+		unsafe {
+			bad_res.free()
+			bad_le.free()
+			bad_dup.free()
+		}
+	}
+	if _ := s1.counter_add(c1, 5, bad_res) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_label
+		errors.destroy_error(err)
+	}
+	if _ := s1.histogram_observe(h1, 5.0, bad_le) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_label
+		errors.destroy_error(err)
+	}
+	if _ := s1.counter_add(c1, 5, bad_dup) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_duplicate_label
+		errors.destroy_error(err)
+	}
+	if _ := s1.histogram_observe(h1, math.nan(), []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	if _ := s1.histogram_observe(h1, math.inf(1), []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// Unflushed hot-path updates are visible live in snapshot() and stats().
+	s1.counter_add(c1, 4, []Label{})!
+	s1.histogram_observe(h1, 25.0, []Label{})!
+	assert reg1.stats().total_observations == 4
+	mut snap_live := reg1.snapshot()!
+	assert snap_live.metrics[0].series[0].counter_val == 5
+	assert snap_live.metrics[1].series[0].hist_count == 2
+	assert snap_live.metrics[1].series[0].hist_sum == 30.0
+	snap_live.destroy()
+
+	// Closing registry flushes shards, blocks new shards/updates/flushes, preserves snapshot().
+	reg1.close()
+	if _ := reg1.new_worker_shard() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	// Error precedence: invalid handle (40206) still precedes closed (40203).
+	if _ := s1.counter_add(c2, 1, []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_invalid_handle
+		errors.destroy_error(err)
+	}
+	// Valid handle on closed registry -> 40203 even with NaN or bad labels.
+	if _ := s1.counter_add(c1, 1, bad_res) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	if _ := s1.histogram_observe(h1, math.nan(), []Label{}) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+	if _ := s1.flush() {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_closed
+		errors.destroy_error(err)
+	}
+
+	mut snap_closed := reg1.snapshot()!
+	assert snap_closed.metrics[0].series[0].counter_val == 5
+	assert snap_closed.metrics[1].series[0].hist_count == 2
+	snap_closed.destroy()
+
+	// Destroy reg1 BEFORE s1: ref-count keeps MeterRegistryState alive until s1.destroy().
+	reg1.destroy()
+	s1.destroy()
+	s1.destroy()
+	assert !s1.is_valid()
+}
+
+fn test_worker_shard_aggregate_overflow_and_hist_sum_inf_atomic() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut reg := new_registry(RegistryConfig{
+		max_metrics:           4
+		max_series_per_metric: 8
+		max_total_series:      16
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+	})!
+	defer {
+		reg.destroy()
+	}
+	c := reg.register_counter('agg_ov', '1', '')!
+	mut b := [1.0, 100.0]
+	defer {
+		unsafe { b.free() }
+	}
+	h := reg.register_histogram('agg_hist', '1', '', b)!
+	mut s1 := reg.new_worker_shard()!
+	mut s2 := reg.new_worker_shard()!
+	defer {
+		s1.destroy()
+		s2.destroy()
+	}
+
+	mut lbl := [Label{
+		key:   'k'
+		value: 'v'
+	}]
+	defer {
+		unsafe { lbl.free() }
+	}
+
+	// Both shards cache series while headroom is large; then drive aggregate near max_u64.
+	s1.counter_add(c, 1, lbl)!
+	s2.counter_add(c, 1, lbl)!
+	// Now committed = 2; both shards hold large leases. Add max_u64 - 12 via s1 (slow path reclaims leases).
+	s1.counter_add(c, max_u64_val - 12, lbl)!
+	// Total is max_u64 - 10. s1 adds 6 (does NOT wrap locally), s2 attempts 5 (does NOT wrap locally,
+	// yet aggregate (max_u64 - 10) + 6 + 5 > max_u64 -> MUST reject atomically with 40213!).
+	s1.counter_add(c, 6, lbl)!
+	if _ := s2.counter_add(c, 5, lbl) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut snap1 := reg.snapshot()!
+	assert snap1.metrics[1].series[0].counter_val == max_u64_val - 4
+	snap1.destroy()
+
+	// Exact remaining 4 fits; direct reg.counter_add(1) and shard.counter_add(1) both fail with 40213;
+	// delta == 0 still succeeds as an observation.
+	s2.counter_add(c, 4, lbl)!
+	if _ := reg.counter_add(c, 1, lbl) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	if _ := s1.counter_add(c, 1, lbl) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	s1.counter_add(c, 0, lbl)!
+	mut snap2 := reg.snapshot()!
+	assert snap2.metrics[1].series[0].counter_val == max_u64_val
+	snap2.destroy()
+
+	// Histogram aggregate f64 sum overflow across two shards: 1.0e308 + 1.0e308 -> +Inf (40212).
+	s1.histogram_observe(h, 1.0, lbl)!
+	s2.histogram_observe(h, 1.0, lbl)!
+	s1.histogram_observe(h, 1.0e308, lbl)!
+	if _ := s2.histogram_observe(h, 1.0e308, lbl) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+	mut hsnap1 := reg.snapshot()!
+	assert hsnap1.metrics[0].series[0].hist_count == 3
+	assert hsnap1.metrics[0].series[0].hist_sum == 1.0e308
+	hsnap1.destroy()
+
+	// Negative canceling sample brings sum back down and succeeds.
+	s2.histogram_observe(h, -0.5e308, lbl)!
+	mut hsnap2 := reg.snapshot()!
+	assert hsnap2.metrics[0].series[0].hist_count == 4
+	assert hsnap2.metrics[0].series[0].hist_sum == 0.5e308
+	hsnap2.destroy()
+
+	// Adv #1 regression: repeated observe + flush near hist_sum_safe_bound must
+	// revoke & re-validate magnitude leases so |sr.hist_sum| + leased never creeps past bound.
+	mut lbl_f := [Label{
+		key:   'k'
+		value: 'flush_bound'
+	}]
+	defer {
+		unsafe { lbl_f.free() }
+	}
+	s1.histogram_observe(h, 9.99999999998e306, lbl_f)!
+	for _ in 0 .. 8 {
+		s1.histogram_observe(h, 9.0e294, lbl_f)!
+		s1.flush()!
+		sr_chk := reg.state.metrics[1].series[1]
+		assert math.abs(sr_chk.hist_sum) + sr_chk.hist_sum_leased_mag <= hist_sum_safe_bound
+			|| sr_chk.hist_sum_leased_mag == 0.0
+	}
+	// Attempting overflow past max_f64 after repeated flushes still fails atomically with 40212.
+	if _ := s1.histogram_observe(h, 1.79e308, lbl_f) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_nan_or_inf
+		errors.destroy_error(err)
+	}
+
+	// Adv binary64 1-ULP rounding headroom regression (3-shard sequence).
+	mut s3 := reg.new_worker_shard()!
+	defer {
+		s3.destroy()
+	}
+	mut lbl_u := [Label{
+		key:   'k'
+		value: 'ulp3'
+	}]
+	defer {
+		unsafe { lbl_u.free() }
+	}
+	s1.histogram_observe(h, 9.999999999999997e306, lbl_u)!
+	s2.histogram_observe(h, 0.0, lbl_u)!
+	s3.histogram_observe(h, 0.0, lbl_u)!
+	s2.histogram_observe(h, 6.237000967296e290, lbl_u)!
+	s2.flush()!
+	sr_ulp := reg.state.metrics[h.metric_idx].series[2]
+	assert math.abs(sr_ulp.hist_sum) + sr_ulp.hist_sum_leased_mag <= hist_sum_safe_bound
+
+	// Mixed direct + shard rounding headroom regression (2 shards + direct observe + flush).
+	mut lbl_mix := [Label{
+		key:   'k'
+		value: 'ulpmix'
+	}]
+	defer {
+		unsafe { lbl_mix.free() }
+	}
+	s1.histogram_observe(h, 0.0, lbl_mix)!
+	s2.histogram_observe(h, 0.0, lbl_mix)!
+	reg.histogram_observe(h, 9.99999999998e306, lbl_mix)!
+	s1.histogram_observe(h, 1.0e295, lbl_mix)!
+	s1.flush()!
+	sr_mix := reg.state.metrics[h.metric_idx].series[3]
+	assert math.abs(sr_mix.hist_sum) + sr_mix.hist_sum_leased_mag <= hist_sum_safe_bound
+
+	// Near-max histogram count across two shards -> atomic 40213 rejection.
+	mut lbl_hc := [Label{
+		key:   'k'
+		value: 'hcnt'
+	}]
+	defer {
+		unsafe { lbl_hc.free() }
+	}
+	s1.histogram_observe(h, 1.0, lbl_hc)!
+	s2.histogram_observe(h, 2.0, lbl_hc)!
+	// Drive internal series count to max_u64_val - 2 while keeping leases consistent.
+	reg.state.mtx.lock()
+	lock_all_shards_locked(reg.state)
+	flush_series_hist_all_locked(mut reg.state, h.metric_idx, 4)
+	reg.state.metrics[h.metric_idx].series[4].hist_count = max_u64_val - 2
+	reg.state.metrics[h.metric_idx].series[4].hist_count_credit_avail = 2
+	unlock_all_shards_locked(reg.state)
+	reg.state.mtx.unlock()
+	s1.histogram_observe(h, 3.0, lbl_hc)!
+	s2.histogram_observe(h, 4.0, lbl_hc)!
+	if _ := s1.histogram_observe(h, 5.0, lbl_hc) {
+		assert false
+	} else {
+		assert errors.code_of(err) == err_overflow
+		errors.destroy_error(err)
+	}
+	mut hcsnap := reg.snapshot()!
+	assert hcsnap.metrics[0].series[1].hist_count == max_u64_val
+	hcsnap.destroy()
+}
+
+fn test_worker_shard_rejected_overflow_leaves_hh_and_credits_unchanged() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	// Adv #2 regression: k=1 Space-Saving under .all_accepted MUST produce identical
+	// eviction outcome with or without a rejected aggregate 1.79e308 observation!
+	mut bounds := [10.0, 100.0]
+	defer {
+		unsafe { bounds.free() }
+	}
+	cfg := RegistryConfig{
+		max_metrics:           2
+		max_series_per_metric: 4
+		max_total_series:      8
+		max_labels_per_series: 2
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+		enable_heavy_hitters:  true
+		heavy_hitters:         HeavyHitterConfig{
+			scope:               .all_accepted
+			max_buckets:         1
+			max_key_bytes:       32
+			max_total_key_bytes: 64
+		}
+	}
+	mut l_a := [Label{
+		key:   'k'
+		value: 'A'
+	}]
+	mut l_b := [Label{
+		key:   'k'
+		value: 'B'
+	}]
+	defer {
+		unsafe {
+			l_a.free()
+			l_b.free()
+		}
+	}
+
+	// Control run (no rejected call) vs Rejection run (rejected 1.79e308 in between).
+	mut winner_is_a := []bool{cap: 2}
+	defer {
+		unsafe { winner_is_a.free() }
+	}
+	for with_reject := 0; with_reject < 2; with_reject++ {
+		mut r := new_registry(cfg)!
+		h := r.register_histogram('hh_iso', '1', '', bounds)!
+		mut s := r.new_worker_shard()!
+		s.histogram_observe(h, 1.0e306, l_a)!
+		s.histogram_observe(h, 1.0, l_a)! // pending in shard slot
+		if with_reject == 1 {
+			if _ := s.histogram_observe(h, 1.79e308, l_a) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_nan_or_inf
+				errors.destroy_error(err)
+			}
+		}
+		r.histogram_observe(h, 1.0, l_b)!
+		mut hh_snap := r.heavy_hitters_snapshot()!
+		winner_is_a << (hh_snap.metrics[0].entries[0].labels[0].value == 'A')
+		hh_snap.destroy()
+		s.destroy()
+		r.destroy()
+	}
+	assert winner_is_a[0] == winner_is_a[1]
+
+	// Weighted Space-Saving u64 saturation test.
+	mut hh := HeavyHitterState{}
+	defer {
+		free_heavy_hitter_state(mut hh)
+	}
+	hcfg := HeavyHitterConfig{
+		scope:               .all_accepted
+		max_buckets:         2
+		max_key_bytes:       32
+		max_total_key_bytes: 128
+	}
+	mut e_a := [LabelEntry{
+		key:   'k'
+		value: 'A'
+	}]
+	defer {
+		unsafe { (&array(&e_a)).free() }
+	}
+	hh_observe_entries_weighted(mut hh, hcfg, e_a, 12345, 5)
+	assert hh.tracked_observations == 5
+	hh.tracked_observations = max_u64_val - 2
+	hh.slots[0].count_est = max_u64_val - 2
+	hh_observe_entries_weighted(mut hh, hcfg, e_a, 12345, 10)
+	assert hh.tracked_observations == max_u64_val
+	assert hh.slots[0].count_est == max_u64_val
+}
+
+fn shard_race_close_worker(sh WorkerMeterShard, ch CounterHandle, hh HistogramHandle, iters int, out_ptr &u64, idx int, global_closed &i64) {
+	mut accepted := u64(0)
+	mut saw_closed := false
+	for i := 0; i < iters; i++ {
+		was_globally_closed := stdatomic.load_i64(global_closed) != 0
+		if was_globally_closed {
+			// Cross-shard linearization: once ANY shard observes 40203, a newly
+			// invoked NaN call on THIS shard MUST return 40203, never 40212!
+			if _ := sh.histogram_observe(hh, math.nan(), []Label{}) {
+				assert false
+			} else {
+				assert errors.code_of(err) == err_closed
+				errors.destroy_error(err)
+			}
+			saw_closed = true
+			continue
+		}
+		if _ := sh.counter_add(ch, 3, []Label{}) {
+			assert !saw_closed
+			accepted++
+		} else {
+			assert errors.code_of(err) == err_closed
+			errors.destroy_error(err)
+			saw_closed = true
+			stdatomic.store_i64(global_closed, 1)
+		}
+		if _ := sh.histogram_observe(hh, f64((i % 10) + 1), []Label{}) {
+			assert !saw_closed
+			accepted++
+		} else {
+			assert errors.code_of(err) == err_closed
+			errors.destroy_error(err)
+			saw_closed = true
+			stdatomic.store_i64(global_closed, 1)
+		}
+	}
+	unsafe {
+		mut dst := &u64(out_ptr)
+		dst[idx] = accepted
+	}
+}
+
+fn test_worker_shard_concurrent_close_linearization_tsan() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	mut reg := new_registry(RegistryConfig{
+		max_metrics:           4
+		max_series_per_metric: 8
+		max_total_series:      16
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+	})!
+	ch := reg.register_counter('rc_cnt', '1', '')!
+	mut bounds := [5.0, 10.0]
+	defer {
+		unsafe { bounds.free() }
+	}
+	hh := reg.register_histogram('rc_hist', '1', '', bounds)!
+
+	n_threads := 4
+	iters := 500
+	mut shards := []WorkerMeterShard{cap: n_threads}
+	for _ in 0 .. n_threads {
+		mut s := reg.new_worker_shard()!
+		// Warm cache before concurrent close race so workers run on hot path.
+		s.counter_add(ch, 3, []Label{})!
+		s.histogram_observe(hh, 1.0, []Label{})!
+		shards << s
+	}
+	mut acc_counts := []u64{len: n_threads, init: 0}
+	mut global_closed_arr := []i64{len: 1, init: 0}
+	defer {
+		unsafe {
+			acc_counts.free()
+			global_closed_arr.free()
+		}
+	}
+	mut ths := []thread{cap: n_threads}
+	for t := 0; t < n_threads; t++ {
+		ths << spawn shard_race_close_worker(shards[t], ch, hh, iters, unsafe { &acc_counts[0] },
+			t, unsafe { &global_closed_arr[0] })
+	}
+	// Close registry concurrently while workers are actively executing hot-path updates!
+	reg.close()
+	for t := 0; t < n_threads; t++ {
+		ths[t].wait()
+	}
+	unsafe { ths.free() }
+
+	mut total_acc := u64(n_threads * 2) // warmup ops
+	for t := 0; t < n_threads; t++ {
+		total_acc += acc_counts[t]
+	}
+	assert reg.stats().total_observations == total_acc
+	mut snap := reg.snapshot()!
+	assert snap.metrics[0].name == 'rc_cnt' && snap.metrics[1].name == 'rc_hist'
+	assert (snap.metrics[0].series[0].counter_val / 3) + snap.metrics[1].series[0].hist_count == total_acc
+	snap.destroy()
+
+	// Destroy reg BEFORE shards (without leaks or UAF, ref-counted teardown).
+	reg.destroy()
+	for t := 0; t < n_threads; t++ {
+		shards[t].destroy()
+	}
+	unsafe { shards.free() }
+}
+
+fn test_worker_shard_cardinality_caps_and_heavy_hitters() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	// .overflow_bucket with max_metrics = 2, max_total_series = 3 -> global normal cap = 3 - 2 = 1!
+	mut reg := new_registry(RegistryConfig{
+		max_metrics:           2
+		max_series_per_metric: 3
+		max_total_series:      3
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .overflow_bucket
+		redactor:              red.ref()!
+		enable_heavy_hitters:  true
+		heavy_hitters:         HeavyHitterConfig{
+			scope:               .all_accepted
+			max_buckets:         8
+			max_key_bytes:       64
+			max_total_key_bytes: 512
+		}
+	})!
+	defer {
+		reg.destroy()
+	}
+	c1 := reg.register_counter('m1', '1', '')!
+	c2 := reg.register_counter('m2', '1', '')!
+	mut s1 := reg.new_worker_shard()!
+	mut s2 := reg.new_worker_shard()!
+	defer {
+		s1.destroy()
+		s2.destroy()
+	}
+
+	mut l_norm := [Label{
+		key:   'api_token'
+		value: 'raw-secret-1'
+	}]
+	mut l_norm_2 := [Label{
+		key:   'api_token'
+		value: 'raw-secret-2'
+	}]
+	mut l_ov := [Label{
+		key:   'user'
+		value: 'bob'
+	}]
+	defer {
+		unsafe {
+			l_norm.free()
+			l_norm_2.free()
+			l_ov.free()
+		}
+	}
+	// Admits the single allowed global normal series (redacted secret collapse!).
+	s1.counter_add(c1, 3, l_norm)!
+	s1.counter_add(c1, 2, l_norm_2)! // hits cached redacted normal slot!
+	s2.counter_add(c1, 4, l_norm_2)! // hits existing normal series on reg, then caches on s2!
+	s2.counter_add(c1, 1, l_norm)! // hot-path hit on s2!
+
+	// Unseen series on c1 and c2 both route to overflow bucket without growing shard key cache!
+	s1.counter_add(c1, 7, l_ov)!
+	s2.counter_add(c2, 9, l_ov)!
+	assert s1.state.key_entries.len == 1
+	assert s2.state.key_entries.len == 1
+	assert reg.stats().total_series == 3
+	assert reg.stats().overflow_bucket_hits == 2
+	assert reg.stats().total_observations == 6
+
+	mut snap := reg.snapshot()!
+	defer {
+		snap.destroy()
+	}
+	assert snap.metrics[0].series.len == 2
+	assert snap.metrics[1].series.len == 1
+	assert snap.metrics[1].series[0].overflow_bucket
+	assert snap.metrics[1].series[0].counter_val == 9
+	mut sum_m1 := u64(0)
+	for sr in snap.metrics[0].series {
+		sum_m1 += sr.counter_val
+	}
+	assert sum_m1 == 17
+
+	// Heavy hitters snapshot flushes shard pending_hh_obs cleanly under .all_accepted!
+	mut hh := reg.heavy_hitters_snapshot()!
+	defer {
+		hh.destroy()
+	}
+	assert hh.enabled
+	assert hh.metrics[0].tracked_observations == 5
+	assert hh.metrics[0].entries[0].count_est == 4
+	assert hh.metrics[0].entries[0].labels[0].value == '[REDACTED]'
+	assert hh.metrics[1].tracked_observations == 1
+}
+
+fn shard_concurrent_worker(sh WorkerMeterShard, ch CounterHandle, hh HistogramHandle, tid int, iters int, n_series int) {
+	mut lbl := [Label{
+		key:   'route'
+		value: ''
+	}]
+	defer {
+		unsafe { lbl.free() }
+	}
+	for i := 0; i < iters; i++ {
+		sv := make_series_val((i + tid * 7) % n_series)
+		lbl[0] = Label{
+			key:   'route'
+			value: sv
+		}
+		sh.counter_add(ch, 2, lbl) or {
+			errors.destroy_error(err)
+			panic('shard worker counter_add failed')
+		}
+		sh.counter_inc(ch, []Label{}) or {
+			errors.destroy_error(err)
+			panic('shard worker unlabeled counter_inc failed')
+		}
+		sh.histogram_observe(hh, f64((i % 50) + 1), lbl) or {
+			errors.destroy_error(err)
+			panic('shard worker histogram_observe failed')
+		}
+		if (i & 63) == 63 {
+			sh.flush() or {
+				errors.destroy_error(err)
+				panic('shard worker flush failed')
+			}
+		}
+		unsafe { sv.free() }
+	}
+}
+
+fn shard_concurrent_scraper(reg MeterRegistry, loops int, out_ptr &int) {
+	mut ok_snaps := 0
+	mut prev_obs := u64(0)
+	for _ in 0 .. loops {
+		st := reg.stats()
+		assert st.total_observations >= prev_obs
+		prev_obs = st.total_observations
+		mut snap := reg.snapshot() or {
+			errors.destroy_error(err)
+			panic('scraper snapshot failed')
+		}
+		for m in snap.metrics {
+			if m.kind == .histogram {
+				for sr in m.series {
+					mut bsum := u64(0)
+					for b in sr.hist_buckets {
+						bsum += b
+					}
+					assert bsum == sr.hist_count
+				}
+			}
+		}
+		snap.destroy()
+		mut hh := reg.heavy_hitters_snapshot() or {
+			errors.destroy_error(err)
+			panic('scraper hh snapshot failed')
+		}
+		hh.destroy()
+		ok_snaps++
+	}
+	unsafe {
+		mut p := &int(out_ptr)
+		*p = ok_snaps
+	}
+}
+
+fn test_worker_shard_concurrent_updates_live_snapshot_and_close_tsan() {
+	mut red := make_test_redactor()!
+	defer {
+		red.destroy()
+	}
+	n_threads := 4
+	iters := 200
+	n_series := 40
+	mut reg := new_registry(RegistryConfig{
+		max_metrics:           8
+		max_series_per_metric: 64
+		max_total_series:      256
+		max_labels_per_series: 4
+		max_label_key_bytes:   32
+		max_label_value_bytes: 64
+		max_histogram_buckets: 8
+		overflow_policy:       .reject
+		redactor:              red.ref()!
+		enable_heavy_hitters:  true
+		heavy_hitters:         HeavyHitterConfig{
+			scope:               .all_accepted
+			max_buckets:         16
+			max_key_bytes:       64
+			max_total_key_bytes: 1024
+		}
+	})!
+	defer {
+		reg.destroy()
+	}
+	ch := reg.register_counter('conc_req', '1', '')!
+	mut bounds := [10.0, 25.0, 40.0]
+	defer {
+		unsafe { bounds.free() }
+	}
+	hh := reg.register_histogram('conc_lat', 'ms', '', bounds)!
+
+	mut shards := []WorkerMeterShard{cap: n_threads}
+	for _ in 0 .. n_threads {
+		shards << reg.new_worker_shard()!
+	}
+	mut threads := []thread{cap: n_threads + 1}
+	mut snap_out := []int{len: 1, init: 0}
+	defer {
+		unsafe { snap_out.free() }
+	}
+	for t := 0; t < n_threads; t++ {
+		threads << spawn shard_concurrent_worker(shards[t], ch, hh, t, iters, n_series)
+	}
+	reg_clone := reg.clone_handle()!
+	threads << spawn shard_concurrent_scraper(reg_clone, 24, unsafe { &snap_out[0] })
+	// Concurrently register an extra metric while workers hit cached hot paths.
+	_ = reg.register_counter('conc_extra', '1', '')!
+	for t := 0; t < threads.len; t++ {
+		threads[t].wait()
+	}
+	unsafe { threads.free() }
+	mut rc := reg_clone
+	rc.destroy()
+	assert snap_out[0] == 24
+
+	// Exact totals BEFORE explicit flush or destroy.
+	expected_ops := u64(n_threads * iters)
+	assert reg.stats().total_observations == expected_ops * 3
+	mut snap_before_close := reg.snapshot()!
+	mut c_sum := u64(0)
+	mut h_cnt := u64(0)
+	for m in snap_before_close.metrics {
+		if m.name == 'conc_req' {
+			for sr in m.series {
+				c_sum += sr.counter_val
+			}
+		} else if m.name == 'conc_lat' {
+			for sr in m.series {
+				h_cnt += sr.hist_count
+			}
+		}
+	}
+	assert c_sum == expected_ops * 3 // 2 (labeled) + 1 (unlabeled) per iter
+	assert h_cnt == expected_ops
+	snap_before_close.destroy()
+
+	// Close registry, destroy all shards, and verify snapshot() remains exact after close().
+	reg.close()
+	for t := 0; t < n_threads; t++ {
+		shards[t].destroy()
+	}
+	unsafe { shards.free() }
+
+	mut snap_after := reg.snapshot()!
+	defer {
+		snap_after.destroy()
+	}
+	mut c_sum_after := u64(0)
+	mut h_cnt_after := u64(0)
+	for m in snap_after.metrics {
+		if m.name == 'conc_req' {
+			for sr in m.series {
+				c_sum_after += sr.counter_val
+			}
+		} else if m.name == 'conc_lat' {
+			for sr in m.series {
+				h_cnt_after += sr.hist_count
+			}
+		}
+	}
+	assert c_sum_after == expected_ops * 3
+	assert h_cnt_after == expected_ops
 }
