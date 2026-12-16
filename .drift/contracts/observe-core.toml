@@ -138,7 +138,7 @@ then.bool_secondary = false
 then.text_output = "[REDACTED]"
 
 [approval]
-behavior_ref = "dr2b:8d4574f91a1f"
+behavior_ref = "dr2b:23f8eae24587"
 assurance_ref = "dr2a:4055138c621d"
 by = "Lukasz Radkiewicz"
-at = 2026-12-11T15:35:09Z
+at = 2026-12-16T15:05:02Z
