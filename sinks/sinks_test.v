@@ -1416,3 +1416,668 @@ fn test_writer_failures_and_all_sinks_closed_semantics() ! {
 		expect_err_code(err, err_closed)
 	}
 }
+
+fn check_prom_desc_rejected_jsonl_ok(ws WriterSink, desc string) ! {
+	mut ok_series := [meters.SeriesSnapshot{
+		counter_val: 1
+	}]
+	defer {
+		unsafe { ok_series.free() }
+	}
+	mut bm := [
+		meters.MetricSnapshot{
+			name:        'ctrl_desc'
+			description: desc
+			kind:        .counter
+			series:      ok_series
+		},
+	]
+	defer {
+		unsafe { (&array(&bm)).free() }
+	}
+	bs := meters.MeterSnapshot{
+		metrics: bm
+	}
+	if _ := ws.write_metrics_text(&bs, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	js := format_metrics_jsonl(&bs, 1024)!
+	defer {
+		unsafe { js.free() }
+	}
+	assert js.ends_with('\n')
+	for j := 0; j < js.len - 1; j++ {
+		assert js[j] >= 0x20 && js[j] != `\r` && js[j] != `\n`
+	}
+}
+
+fn check_prom_valid_escapes() ! {
+	mut esc_lbl := [
+		meters.LabelEntry{
+			key:   'path'
+			value: 'a\\b"c\nd\\n\te\\'
+		},
+	]
+	defer {
+		unsafe { (&array(&esc_lbl)).free() }
+	}
+	mut esc_ser := [meters.SeriesSnapshot{
+		labels:      esc_lbl
+		counter_val: 9
+	}]
+	defer {
+		unsafe { esc_ser.free() }
+	}
+	mut esc_m := [
+		meters.MetricSnapshot{
+			name:        'esc_ok'
+			description: 'help\\slash\nline2\ttab\\'
+			kind:        .counter
+			series:      esc_ser
+		},
+	]
+	defer {
+		unsafe { (&array(&esc_m)).free() }
+	}
+	esc_snap := meters.MeterSnapshot{
+		metrics: esc_m
+	}
+	esc_txt := format_metrics_text(&esc_snap, 1024)!
+	defer {
+		unsafe { esc_txt.free() }
+	}
+	assert esc_txt == '# HELP esc_ok help\\\\slash\\nline2\ttab\\\\\n# TYPE esc_ok counter\nesc_ok{path="a\\\\b\\"c\\nd\\\\n\te\\\\"} 9\n'
+}
+
+fn test_prometheus_crlf_control_bytes_and_duplicate_validation_rejected() ! {
+	mut bw := new_buffer_writer(2048)!
+	defer {
+		bw.destroy()
+	}
+	mut ws := new_writer_sink(WriterSinkConfig{
+		writer:         bw.byte_writer_ref()!
+		max_line_bytes: 512
+	})!
+	defer {
+		ws.destroy()
+	}
+
+	mut ok_series := [meters.SeriesSnapshot{
+		counter_val: 1
+	}]
+	defer {
+		unsafe { ok_series.free() }
+	}
+
+	// 1. Forbidden control bytes (\r\n, bare \r, NUL, DEL) in description must fail closed
+	// on Prometheus text exposition (0 bytes written), while JSONL escapes them safely.
+	mut bad_descs := [
+		'line1\r\n# TYPE evil counter',
+		'bare\rcr',
+		'nul\x00byte',
+		'del\x7fbyte',
+	]
+	defer {
+		unsafe { (&array(&bad_descs)).free() }
+	}
+	for i := 0; i < bad_descs.len; i++ {
+		check_prom_desc_rejected_jsonl_ok(ws, bad_descs[i])!
+	}
+	assert bw.len() == 0
+
+	// 2. Forbidden control bytes in label values must fail closed on Prometheus text exposition.
+	mut bad_vals := [
+		'v\r\n# TYPE evil counter',
+		'v\rcr',
+		'v\x00nul',
+		'v\x7fdel',
+	]
+	defer {
+		unsafe { (&array(&bad_vals)).free() }
+	}
+	for i := 0; i < bad_vals.len; i++ {
+		mut bl := [meters.LabelEntry{
+			key:   'k'
+			value: bad_vals[i]
+		}]
+		mut bser := [meters.SeriesSnapshot{
+			labels:      bl
+			counter_val: 1
+		}]
+		mut bm := [
+			meters.MetricSnapshot{
+				name:        'ctrl_lbl'
+				description: 'ok'
+				kind:        .counter
+				series:      bser
+			},
+		]
+		bs := meters.MeterSnapshot{
+			metrics: bm
+		}
+		if _ := ws.write_metrics_text(&bs, 1024) {
+			assert false
+		} else {
+			expect_err_code(err, err_invalid_input)
+		}
+		unsafe {
+			(&array(&bm)).free()
+			bser.free()
+			(&array(&bl)).free()
+		}
+	}
+	assert bw.len() == 0
+
+	// 3. Valid Prometheus escapes (\, ", \n, trailing \, literal \n vs newline, \t) survive cleanly.
+	check_prom_valid_escapes()!
+
+	// 4. Duplicate label keys within one series must be rejected on both formatters.
+	mut dup_lbl := [
+		meters.LabelEntry{
+			key:   'env'
+			value: 'a'
+		},
+		meters.LabelEntry{
+			key:   'env'
+			value: 'b'
+		},
+	]
+	mut dup_ser := [meters.SeriesSnapshot{
+		labels:      dup_lbl
+		counter_val: 1
+	}]
+	mut dup_lm := [
+		meters.MetricSnapshot{
+			name:   'dup_lbl_metric'
+			kind:   .counter
+			series: dup_ser
+		},
+	]
+	dup_lsnap := meters.MeterSnapshot{
+		metrics: dup_lm
+	}
+	if _ := ws.write_metrics_text(&dup_lsnap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := ws.write_metrics_jsonl(&dup_lsnap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	unsafe {
+		(&array(&dup_lm)).free()
+		dup_ser.free()
+		(&array(&dup_lbl)).free()
+	}
+
+	// 5. Duplicate metric names (adjacent and non-adjacent [a, b, a]) must be rejected on both formatters.
+	mut dup_mm := [
+		meters.MetricSnapshot{
+			name:   'same_a'
+			kind:   .counter
+			series: ok_series
+		},
+		meters.MetricSnapshot{
+			name:   'mid_b'
+			kind:   .counter
+			series: ok_series
+		},
+		meters.MetricSnapshot{
+			name:   'same_a'
+			kind:   .counter
+			series: ok_series
+		},
+	]
+	dup_msnap := meters.MeterSnapshot{
+		metrics: dup_mm
+	}
+	if _ := ws.write_metrics_text(&dup_msnap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := ws.write_metrics_jsonl(&dup_msnap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	unsafe { (&array(&dup_mm)).free() }
+
+	// 6. Exhaustive 0x00..0x7f byte sweep in both description and label value against oracle:
+	// reject on Prometheus text iff (b < 0x20 && b != '\n' && b != '\t') || b == 0x7f;
+	// JSONL always accepts and escapes all ASCII bytes cleanly.
+	mut bbuf := []u8{len: 3}
+	defer {
+		unsafe { bbuf.free() }
+	}
+	bbuf[0] = `x`
+	bbuf[2] = `y`
+	for b := 0; b <= 0x7f; b++ {
+		bbuf[1] = u8(b)
+		s := alloc_owned_string(bbuf)
+		want_reject := (b < 0x20 && b != int(`\n`) && b != int(`\t`)) || b == 0x7f
+		check_prom_byte_oracle(ws, s, want_reject) or {
+			unsafe { s.free() }
+			return err
+		}
+		unsafe { s.free() }
+	}
+
+	// 7. Histogram derived-name suffix collisions (x + x_bucket / x_sum / x_count).
+	mut h_bounds := [1.0]
+	mut h_buckets := [u64(1), 0]
+	defer {
+		unsafe {
+			h_bounds.free()
+			h_buckets.free()
+		}
+	}
+	mut h_ser := [
+		meters.SeriesSnapshot{
+			hist_count:   1
+			hist_sum:     0.5
+			hist_min:     0.5
+			hist_max:     0.5
+			hist_buckets: h_buckets
+		},
+	]
+	defer {
+		unsafe { h_ser.free() }
+	}
+	mut colliding_names := ['lat_bucket', 'lat_sum', 'lat_count']
+	defer {
+		unsafe { (&array(&colliding_names)).free() }
+	}
+	for i := 0; i < colliding_names.len; i++ {
+		mut col_m := [
+			meters.MetricSnapshot{
+				name:   'lat'
+				kind:   .histogram
+				bounds: h_bounds
+				series: h_ser
+			},
+			meters.MetricSnapshot{
+				name:   colliding_names[i]
+				kind:   .counter
+				series: ok_series
+			},
+		]
+		col_snap := meters.MeterSnapshot{
+			metrics: col_m
+		}
+		if _ := ws.write_metrics_text(&col_snap, 1024) {
+			assert false
+		} else {
+			expect_err_code(err, err_invalid_input)
+		}
+		if _ := ws.write_metrics_jsonl(&col_snap, 1024) {
+			assert false
+		} else {
+			expect_err_code(err, err_invalid_input)
+		}
+		unsafe { (&array(&col_m)).free() }
+	}
+
+	// 8. Reserved __* label on non-overflow series and contradictory overflow_bucket labels rejected.
+	check_reserved_and_overflow_label_validation(ws)!
+
+	// 9. Duplicate effective series (permuted labels & dual overflow buckets) rejected;
+	// unsorted single series canonicalizes label key order deterministically.
+	check_duplicate_effective_series_and_canonical_order(ws)!
+	assert bw.len() == 0
+}
+
+fn check_prom_byte_oracle(ws WriterSink, s string, want_reject bool) ! {
+	mut lbl := [meters.LabelEntry{
+		key:   'k'
+		value: s
+	}]
+	defer {
+		unsafe { (&array(&lbl)).free() }
+	}
+	mut ser := [meters.SeriesSnapshot{
+		labels:      lbl
+		counter_val: 1
+	}]
+	defer {
+		unsafe { ser.free() }
+	}
+	mut dm := [
+		meters.MetricSnapshot{
+			name:        'sweep_desc'
+			description: s
+			kind:        .counter
+			series:      ser
+		},
+	]
+	defer {
+		unsafe { (&array(&dm)).free() }
+	}
+	dsnap := meters.MeterSnapshot{
+		metrics: dm
+	}
+	if want_reject {
+		if _ := ws.write_metrics_text(&dsnap, 1024) {
+			assert false
+		} else {
+			expect_err_code(err, err_invalid_input)
+		}
+	} else {
+		txt := format_metrics_text(&dsnap, 1024)!
+		unsafe { txt.free() }
+	}
+	js := format_metrics_jsonl(&dsnap, 1024)!
+	defer {
+		unsafe { js.free() }
+	}
+	assert js.ends_with('\n')
+	for j := 0; j < js.len - 1; j++ {
+		assert js[j] >= 0x20
+	}
+}
+
+fn check_reserved_and_overflow_label_validation(ws WriterSink) ! {
+	// Reserved __name__ on non-overflow series -> reject
+	mut res_lbl := [meters.LabelEntry{
+		key:   '__name__'
+		value: 'evil'
+	}]
+	defer {
+		unsafe { (&array(&res_lbl)).free() }
+	}
+	mut res_ser := [meters.SeriesSnapshot{
+		labels:          res_lbl
+		overflow_bucket: false
+		counter_val:     1
+	}]
+	defer {
+		unsafe { res_ser.free() }
+	}
+	mut res_m := [
+		meters.MetricSnapshot{
+			name:   'res_lbl_m'
+			kind:   .counter
+			series: res_ser
+		},
+	]
+	defer {
+		unsafe { (&array(&res_m)).free() }
+	}
+	res_snap := meters.MeterSnapshot{
+		metrics: res_m
+	}
+	if _ := ws.write_metrics_text(&res_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+
+	// Contradictory overflow_bucket: true with ordinary label -> reject
+	mut bad_ov_lbl := [meters.LabelEntry{
+		key:   'env'
+		value: 'prod'
+	}]
+	defer {
+		unsafe { (&array(&bad_ov_lbl)).free() }
+	}
+	mut bad_ov_ser := [
+		meters.SeriesSnapshot{
+			labels:          bad_ov_lbl
+			overflow_bucket: true
+			counter_val:     1
+		},
+	]
+	defer {
+		unsafe { bad_ov_ser.free() }
+	}
+	mut bad_ov_m := [
+		meters.MetricSnapshot{
+			name:   'bad_ov_m'
+			kind:   .counter
+			series: bad_ov_ser
+		},
+	]
+	defer {
+		unsafe { (&array(&bad_ov_m)).free() }
+	}
+	bad_ov_snap := meters.MeterSnapshot{
+		metrics: bad_ov_m
+	}
+	if _ := ws.write_metrics_text(&bad_ov_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+}
+
+fn check_duplicate_effective_series_and_canonical_order(ws WriterSink) ! {
+	// Permuted duplicate series: {a="1",b="2"} vs {b="2",a="1"} -> reject
+	mut l1 := [
+		meters.LabelEntry{
+			key:   'a'
+			value: '1'
+		},
+		meters.LabelEntry{
+			key:   'b'
+			value: '2'
+		},
+	]
+	mut l2 := [
+		meters.LabelEntry{
+			key:   'b'
+			value: '2'
+		},
+		meters.LabelEntry{
+			key:   'a'
+			value: '1'
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&l1)).free()
+			(&array(&l2)).free()
+		}
+	}
+	mut perm_ser := [
+		meters.SeriesSnapshot{
+			labels:      l1
+			counter_val: 1
+		},
+		meters.SeriesSnapshot{
+			labels:      l2
+			counter_val: 2
+		},
+	]
+	defer {
+		unsafe { perm_ser.free() }
+	}
+	mut perm_m := [
+		meters.MetricSnapshot{
+			name:   'perm_dup'
+			kind:   .counter
+			series: perm_ser
+		},
+	]
+	defer {
+		unsafe { (&array(&perm_m)).free() }
+	}
+	perm_snap := meters.MeterSnapshot{
+		metrics: perm_m
+	}
+	if _ := ws.write_metrics_text(&perm_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	if _ := ws.write_metrics_jsonl(&perm_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+
+	// Dual overflow buckets (shorthand empty labels + explicit __overflow__="true") -> reject
+	mut ov_lbl := [meters.LabelEntry{
+		key:   '__overflow__'
+		value: 'true'
+	}]
+	defer {
+		unsafe { (&array(&ov_lbl)).free() }
+	}
+	mut dual_ov := [
+		meters.SeriesSnapshot{
+			overflow_bucket: true
+			counter_val:     1
+		},
+		meters.SeriesSnapshot{
+			labels:          ov_lbl
+			overflow_bucket: true
+			counter_val:     2
+		},
+	]
+	defer {
+		unsafe { dual_ov.free() }
+	}
+	mut dov_m := [
+		meters.MetricSnapshot{
+			name:   'dual_ov'
+			kind:   .counter
+			series: dual_ov
+		},
+	]
+	defer {
+		unsafe { (&array(&dov_m)).free() }
+	}
+	dov_snap := meters.MeterSnapshot{
+		metrics: dov_m
+	}
+	if _ := ws.write_metrics_text(&dov_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+
+	// Single hand-built unsorted series emits canonical sorted label order
+	mut single_unsorted := [
+		meters.SeriesSnapshot{
+			labels:      l2
+			counter_val: 7
+		},
+	]
+	defer {
+		unsafe { single_unsorted.free() }
+	}
+	mut cu_m := [
+		meters.MetricSnapshot{
+			name:   'canon_m'
+			kind:   .counter
+			series: single_unsorted
+		},
+	]
+	defer {
+		unsafe { (&array(&cu_m)).free() }
+	}
+	cu_snap := meters.MeterSnapshot{
+		metrics: cu_m
+	}
+	cu_txt := format_metrics_text(&cu_snap, 1024)!
+	defer {
+		unsafe { cu_txt.free() }
+	}
+	assert cu_txt.contains('canon_m{a="1",b="2"} 7\n')
+
+	// Empty-valued Prometheus label equivalence: x 1 vs x{env=""} 2 (and {a="1"} vs {a="1",b=""})
+	// identify the same Prometheus time series -> fail closed (0 bytes) on text, allowed on JSONL.
+	mut emp_lbl := [meters.LabelEntry{
+		key:   'env'
+		value: ''
+	}]
+	mut emp_ser := [
+		meters.SeriesSnapshot{
+			counter_val: 1
+		},
+		meters.SeriesSnapshot{
+			labels:      emp_lbl
+			counter_val: 2
+		},
+	]
+	mut emp_m := [
+		meters.MetricSnapshot{
+			name:   'emp_prom_dup'
+			kind:   .counter
+			series: emp_ser
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&emp_m)).free()
+			emp_ser.free()
+			(&array(&emp_lbl)).free()
+		}
+	}
+	emp_snap := meters.MeterSnapshot{
+		metrics: emp_m
+	}
+	if _ := ws.write_metrics_text(&emp_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+	emp_js := format_metrics_jsonl(&emp_snap, 1024)!
+	defer {
+		unsafe { emp_js.free() }
+	}
+	assert emp_js.contains('"labels":[]')
+	assert emp_js.contains('"labels":[{"k":"env","v":""}]')
+
+	mut partial_a := [meters.LabelEntry{
+		key:   'a'
+		value: '1'
+	}]
+	mut partial_ab := [
+		meters.LabelEntry{
+			key:   'b'
+			value: ''
+		},
+		meters.LabelEntry{
+			key:   'a'
+			value: '1'
+		},
+	]
+	mut partial_ser := [
+		meters.SeriesSnapshot{
+			labels:      partial_a
+			counter_val: 1
+		},
+		meters.SeriesSnapshot{
+			labels:      partial_ab
+			counter_val: 2
+		},
+	]
+	mut partial_m := [
+		meters.MetricSnapshot{
+			name:   'emp_prom_partial'
+			kind:   .counter
+			series: partial_ser
+		},
+	]
+	defer {
+		unsafe {
+			(&array(&partial_m)).free()
+			partial_ser.free()
+			(&array(&partial_a)).free()
+			(&array(&partial_ab)).free()
+		}
+	}
+	partial_snap := meters.MeterSnapshot{
+		metrics: partial_m
+	}
+	if _ := ws.write_metrics_text(&partial_snap, 1024) {
+		assert false
+	} else {
+		expect_err_code(err, err_invalid_input)
+	}
+}

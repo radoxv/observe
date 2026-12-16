@@ -25,7 +25,7 @@ without circular imports or global singletons:
 
 | Constant | Code | `base.errors.Code` | Trigger |
 |---|---|---|---|
-| `err_invalid_config` | `40001` | `.invalid_input` | Invalid redaction config, empty `sensitive_value_substrings` entry, `.unset` overflow action, zero PRNG seed, `max_input_bytes < max_value_bytes`, or replacement exceeding `max_value_bytes` |
+| `err_invalid_config` | `40001` | `.invalid_input` | Invalid redaction config, empty `sensitive_value_substrings` entry, `.unset` overflow action, zero PRNG seed, `max_input_bytes < max_value_bytes`, replacement exceeding `max_value_bytes`, or replacement matching a configured sensitive pattern |
 | `err_uninitialized` | `40002` | `.invalid_input` | Operation on zero-value or destroyed `Redactor`, `RedactorRef`, `IdGenerator`, `IdGeneratorRef`, `ClockRef`, or invalid `TraceContext`/`TraceId`/`SpanId` |
 | `err_invalid_input` | `40003` | `.invalid_input` | Empty/control-byte key, invalid UTF-8, `.unset` `AttrKind`, or all-zero ID bytes |
 | `err_limit_exceeded` | `40004` | `.limit_exceeded` | Key exceeds `max_key_bytes`, input exceeds `max_input_bytes`, value/text exceeds bound under `.reject`, or `max_bytes < replacement.len` |

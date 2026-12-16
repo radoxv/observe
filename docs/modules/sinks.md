@@ -42,7 +42,7 @@ caps without re-running redaction.
 | `err_short_write` | `40406` | `.unavailable` | Underlying `ByteWriterRef.write` returned `<= 0` or `> buf.len` (zero-progress / invalid write count) |
 | `err_writer_failed` | `40407` | `.unavailable` | Underlying writer failure |
 | `err_fanout_partial` | `40409` | `.unavailable` | One or more fanout targets failed under `FanoutErrorPolicy.best_effort` |
-| `err_invalid_input` | `40410` | `.invalid_input` | Invalid record/span/snapshot, `NaN`/`Inf`, invalid UTF-8, control bytes in keys/names, or `max_bytes <= 0` |
+| `err_invalid_input` | `40410` | `.invalid_input` | Invalid record/span/snapshot, `NaN`/`Inf`, invalid UTF-8, control bytes in keys/names (or stricter-than-0.0.4 non-`\n`/`\t` control bytes including `\r`/NUL/DEL in Prometheus descriptions/label values), duplicate or histogram-suffix-colliding metric names, reserved `__*` non-overflow or contradictory overflow labels, duplicate label keys or duplicate effective series, or `max_bytes <= 0` |
 | `err_buffer_too_small` | `40411` | `.invalid_input` | Caller buffer too small |
 
 ## Public API

@@ -1444,29 +1444,154 @@ pub fn format_span_jsonl(span traces.SpanView, max_bytes int) !string {
 	return alloc_owned_string(out)
 }
 
-fn compare_label_entries(a []meters.LabelEntry, b []meters.LabelEntry) int {
-	min_len := if a.len < b.len { a.len } else { b.len }
+fn labels_are_sorted(labels []meters.LabelEntry) bool {
+	for i := 1; i < labels.len; i++ {
+		if labels[i - 1].key > labels[i].key {
+			return false
+		}
+	}
+	return true
+}
+
+fn kth_sorted_label(labels []meters.LabelEntry, rank int) meters.LabelEntry {
+	if labels_are_sorted(labels) {
+		return labels[rank]
+	}
+	for i := 0; i < labels.len; i++ {
+		mut smaller := 0
+		ki := labels[i].key
+		for j := 0; j < labels.len; j++ {
+			if labels[j].key < ki {
+				smaller++
+			}
+		}
+		if smaller == rank {
+			return labels[i]
+		}
+	}
+	return labels[rank]
+}
+
+fn kth_sorted_nonempty_label(labels []meters.LabelEntry, rank int) meters.LabelEntry {
+	if labels_are_sorted(labels) {
+		mut seen := 0
+		for i := 0; i < labels.len; i++ {
+			if labels[i].value.len > 0 {
+				if seen == rank {
+					return labels[i]
+				}
+				seen++
+			}
+		}
+	}
+	for i := 0; i < labels.len; i++ {
+		if labels[i].value.len == 0 {
+			continue
+		}
+		mut smaller := 0
+		ki := labels[i].key
+		for j := 0; j < labels.len; j++ {
+			if labels[j].value.len > 0 && labels[j].key < ki {
+				smaller++
+			}
+		}
+		if smaller == rank {
+			return labels[i]
+		}
+	}
+	return meters.LabelEntry{}
+}
+
+fn effective_label_count(sr meters.SeriesSnapshot, ignore_empty_values bool) int {
+	if sr.overflow_bucket {
+		return 1
+	}
+	if !ignore_empty_values {
+		return sr.labels.len
+	}
+	mut count := 0
+	for i := 0; i < sr.labels.len; i++ {
+		if sr.labels[i].value.len > 0 {
+			count++
+		}
+	}
+	return count
+}
+
+fn effective_kth_label(sr meters.SeriesSnapshot, rank int, ignore_empty_values bool) meters.LabelEntry {
+	if sr.overflow_bucket {
+		return meters.LabelEntry{
+			key:   '__overflow__'
+			value: 'true'
+		}
+	}
+	if ignore_empty_values {
+		return kth_sorted_nonempty_label(sr.labels, rank)
+	}
+	return kth_sorted_label(sr.labels, rank)
+}
+
+fn compare_series_canonical(a meters.SeriesSnapshot, b meters.SeriesSnapshot, ignore_empty_values bool) int {
+	al := effective_label_count(a, ignore_empty_values)
+	bl := effective_label_count(b, ignore_empty_values)
+	min_len := if al < bl { al } else { bl }
 	for i := 0; i < min_len; i++ {
-		if a[i].key < b[i].key {
+		la := effective_kth_label(a, i, ignore_empty_values)
+		lb := effective_kth_label(b, i, ignore_empty_values)
+		if la.key < lb.key {
 			return -1
 		}
-		if a[i].key > b[i].key {
+		if la.key > lb.key {
 			return 1
 		}
-		if a[i].value < b[i].value {
+		if la.value < lb.value {
 			return -1
 		}
-		if a[i].value > b[i].value {
+		if la.value > lb.value {
 			return 1
 		}
 	}
-	if a.len < b.len {
+	if al < bl {
 		return -1
 	}
-	if a.len > b.len {
+	if al > bl {
 		return 1
 	}
 	return 0
+}
+
+fn eq_sub_sinks(s string, offset int, lit string) bool {
+	if offset < 0 || offset + lit.len > s.len {
+		return false
+	}
+	for i := 0; i < lit.len; i++ {
+		if s[offset + i] != lit[i] {
+			return false
+		}
+	}
+	return true
+}
+
+fn is_hist_derived_name(candidate string, hist_name string) bool {
+	if candidate.len <= hist_name.len {
+		return false
+	}
+	for i := 0; i < hist_name.len; i++ {
+		if candidate[i] != hist_name[i] {
+			return false
+		}
+	}
+	rem := candidate.len - hist_name.len
+	if rem == 7 && eq_sub_sinks(candidate, hist_name.len, '_bucket') {
+		return true
+	}
+	if rem == 4 && eq_sub_sinks(candidate, hist_name.len, '_sum') {
+		return true
+	}
+	if rem == 6 && eq_sub_sinks(candidate, hist_name.len, '_count') {
+		return true
+	}
+	return false
 }
 
 fn is_valid_prom_metric_name(name string) bool {
@@ -1505,13 +1630,26 @@ fn is_valid_prom_label_key(key string) bool {
 	return true
 }
 
-fn validate_metric_snapshot(m meters.MetricSnapshot) ! {
+fn has_prom_forbidden_control_bytes(s string) bool {
+	for i := 0; i < s.len; i++ {
+		b := s[i]
+		if (b < 0x20 && b != `\n` && b != `\t`) || b == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+fn validate_metric_snapshot(m meters.MetricSnapshot, for_prom_text bool) ! {
 	if !is_valid_prom_metric_name(m.name) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid metric name')
 	}
 	if has_control_bytes(m.unit) || !observe.is_valid_utf8(m.unit)
 		|| !observe.is_valid_utf8(m.description) {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid metric metadata')
+	}
+	if for_prom_text && has_prom_forbidden_control_bytes(m.description) {
+		return errors.new_literal(err_invalid_input, .invalid_input, 'forbidden control byte in metric description')
 	}
 	if m.kind == .unset {
 		return errors.new_literal(err_invalid_input, .invalid_input, 'unset metric kind')
@@ -1537,14 +1675,31 @@ fn validate_metric_snapshot(m meters.MetricSnapshot) ! {
 	}
 	for si := 0; si < m.series.len; si++ {
 		sr := m.series[si]
+		if sr.overflow_bucket {
+			if sr.labels.len > 1
+				|| (sr.labels.len == 1 && (sr.labels[0].key != '__overflow__' || sr.labels[0].value != 'true')) {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'invalid labels on overflow bucket series')
+			}
+		}
 		for li := 0; li < sr.labels.len; li++ {
 			le := sr.labels[li]
 			if !is_valid_prom_label_key(le.key) || !observe.is_valid_utf8(le.key)
 				|| !observe.is_valid_utf8(le.value) {
 				return errors.new_literal(err_invalid_input, .invalid_input, 'invalid metric label')
 			}
+			if !sr.overflow_bucket && le.key.len >= 2 && le.key[0] == `_` && le.key[1] == `_` {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'reserved double-underscore label on non-overflow series')
+			}
+			if for_prom_text && has_prom_forbidden_control_bytes(le.value) {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'forbidden control byte in metric label value')
+			}
 			if m.kind == .histogram && le.key == 'le' {
 				return errors.new_literal(err_invalid_input, .invalid_input, 'reserved le label on histogram')
+			}
+			for lj := 0; lj < li; lj++ {
+				if sr.labels[lj].key == le.key {
+					return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate metric label key')
+				}
 			}
 		}
 		if m.kind == .gauge && (math.is_nan(sr.gauge_val) || math.is_inf(sr.gauge_val, 0)) {
@@ -1574,6 +1729,39 @@ fn validate_metric_snapshot(m meters.MetricSnapshot) ! {
 			}
 		}
 	}
+	if m.series.len >= 2 {
+		s_order := sorted_series_indices(m.series, for_prom_text)
+		defer {
+			if s_order.cap > 0 {
+				unsafe { s_order.free() }
+			}
+		}
+		for si := 1; si < s_order.len; si++ {
+			if compare_series_canonical(m.series[s_order[si - 1]], m.series[s_order[si]],
+				for_prom_text) == 0 {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate effective metric series')
+			}
+		}
+	}
+}
+
+fn validate_snapshot_metric_names(metrics []meters.MetricSnapshot, m_order []int) ! {
+	for mi := 1; mi < m_order.len; mi++ {
+		if metrics[m_order[mi - 1]].name == metrics[m_order[mi]].name {
+			return errors.new_literal(err_invalid_input, .invalid_input, 'duplicate metric name in snapshot')
+		}
+	}
+	for i := 0; i < metrics.len; i++ {
+		if metrics[i].kind != .histogram {
+			continue
+		}
+		hname := metrics[i].name
+		for j := 0; j < metrics.len; j++ {
+			if i != j && is_hist_derived_name(metrics[j].name, hname) {
+				return errors.new_literal(err_invalid_input, .invalid_input, 'metric name collides with histogram suffix')
+			}
+		}
+	}
 }
 
 fn sorted_metric_indices(metrics []meters.MetricSnapshot) []int {
@@ -1591,18 +1779,47 @@ fn sorted_metric_indices(metrics []meters.MetricSnapshot) []int {
 	return order
 }
 
-fn sorted_series_indices(series []meters.SeriesSnapshot) []int {
-	mut order := []int{cap: series.len}
-	for i := 0; i < series.len; i++ {
-		order << i
-		mut j := order.len - 1
-		for j > 0
-			&& compare_label_entries(series[order[j - 1]].labels, series[order[j]].labels) > 0 {
-			tmp := order[j - 1]
-			order[j - 1] = order[j]
-			order[j] = tmp
-			j--
+fn series_idx_sift_down(series []meters.SeriesSnapshot, mut order []int, start int, limit int, ignore_empty_values bool) {
+	mut idx := start
+	for {
+		left := 2 * idx + 1
+		if left >= limit {
+			break
 		}
+		mut largest := left
+		right := left + 1
+		if right < limit
+			&& compare_series_canonical(series[order[right]], series[order[left]], ignore_empty_values) > 0 {
+			largest = right
+		}
+		if compare_series_canonical(series[order[largest]], series[order[idx]], ignore_empty_values) > 0 {
+			tmp := order[idx]
+			order[idx] = order[largest]
+			order[largest] = tmp
+			idx = largest
+		} else {
+			break
+		}
+	}
+}
+
+fn sorted_series_indices(series []meters.SeriesSnapshot, ignore_empty_values bool) []int {
+	n := series.len
+	mut order := []int{cap: n}
+	for i := 0; i < n; i++ {
+		order << i
+	}
+	if n < 2 {
+		return order
+	}
+	for i := n / 2 - 1; i >= 0; i-- {
+		series_idx_sift_down(series, mut order, i, n, ignore_empty_values)
+	}
+	for end := n - 1; end > 0; end-- {
+		tmp := order[0]
+		order[0] = order[end]
+		order[end] = tmp
+		series_idx_sift_down(series, mut order, 0, end, ignore_empty_values)
 	}
 	return order
 }
@@ -1612,13 +1829,7 @@ fn format_metrics_jsonl_into(snap &meters.MeterSnapshot, max_bytes int, mut out 
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid snapshot or max_bytes')
 	}
 	for mi := 0; mi < snap.metrics.len; mi++ {
-		validate_metric_snapshot(snap.metrics[mi])!
-	}
-	unsafe {
-		out.len = 0
-	}
-	mut w := BoundedWriter{
-		max_len: max_bytes
+		validate_metric_snapshot(snap.metrics[mi], false)!
 	}
 	m_order := sorted_metric_indices(snap.metrics)
 	defer {
@@ -1626,9 +1837,16 @@ fn format_metrics_jsonl_into(snap &meters.MeterSnapshot, max_bytes int, mut out 
 			unsafe { m_order.free() }
 		}
 	}
+	validate_snapshot_metric_names(snap.metrics, m_order)!
+	unsafe {
+		out.len = 0
+	}
+	mut w := BoundedWriter{
+		max_len: max_bytes
+	}
 	for mi := 0; mi < m_order.len; mi++ {
 		m := snap.metrics[m_order[mi]]
-		s_order := sorted_series_indices(m.series)
+		s_order := sorted_series_indices(m.series, false)
 		for si := 0; si < s_order.len; si++ {
 			sr := m.series[s_order[si]]
 			w.push_raw(mut out, '{"name":')
@@ -1660,10 +1878,11 @@ fn format_metrics_jsonl_into(snap &meters.MeterSnapshot, max_bytes int, mut out 
 				if li > 0 {
 					w.push_byte(mut out, `,`)
 				}
+				le := kth_sorted_label(sr.labels, li)
 				w.push_raw(mut out, '{"k":')
-				w.push_json_str(mut out, sr.labels[li].key)
+				w.push_json_str(mut out, le.key)
 				w.push_raw(mut out, ',"v":')
-				w.push_json_str(mut out, sr.labels[li].value)
+				w.push_json_str(mut out, le.value)
 				w.push_byte(mut out, `}`)
 			}
 			w.push_raw(mut out, '],"overflow":')
@@ -1793,9 +2012,10 @@ fn (mut w BoundedWriter) push_prom_labels(mut buf []u8, labels []meters.LabelEnt
 		if i > 0 {
 			w.push_byte(mut buf, `,`)
 		}
-		w.push_raw(mut buf, labels[i].key)
+		le := kth_sorted_label(labels, i)
+		w.push_raw(mut buf, le.key)
 		w.push_raw(mut buf, '="')
-		w.push_prom_label_escaped(mut buf, labels[i].value)
+		w.push_prom_label_escaped(mut buf, le.value)
 		w.push_byte(mut buf, `"`)
 	}
 	if has_ov {
@@ -1815,9 +2035,10 @@ fn (mut w BoundedWriter) push_prom_bucket_labels(mut buf []u8, labels []meters.L
 		if wrote {
 			w.push_byte(mut buf, `,`)
 		}
-		w.push_raw(mut buf, labels[i].key)
+		le := kth_sorted_label(labels, i)
+		w.push_raw(mut buf, le.key)
 		w.push_raw(mut buf, '="')
-		w.push_prom_label_escaped(mut buf, labels[i].value)
+		w.push_prom_label_escaped(mut buf, le.value)
 		w.push_byte(mut buf, `"`)
 		wrote = true
 	}
@@ -1845,19 +2066,20 @@ fn format_metrics_text_into(snap &meters.MeterSnapshot, max_bytes int, mut out [
 		return errors.new_literal(err_invalid_input, .invalid_input, 'invalid snapshot or max_bytes')
 	}
 	for mi := 0; mi < snap.metrics.len; mi++ {
-		validate_metric_snapshot(snap.metrics[mi])!
-	}
-	unsafe {
-		out.len = 0
-	}
-	mut w := BoundedWriter{
-		max_len: max_bytes
+		validate_metric_snapshot(snap.metrics[mi], true)!
 	}
 	m_order := sorted_metric_indices(snap.metrics)
 	defer {
 		if m_order.cap > 0 {
 			unsafe { m_order.free() }
 		}
+	}
+	validate_snapshot_metric_names(snap.metrics, m_order)!
+	unsafe {
+		out.len = 0
+	}
+	mut w := BoundedWriter{
+		max_len: max_bytes
 	}
 	for mi := 0; mi < m_order.len; mi++ {
 		m := snap.metrics[m_order[mi]]
@@ -1877,7 +2099,7 @@ fn format_metrics_text_into(snap &meters.MeterSnapshot, max_bytes int, mut out [
 				return errors.new_literal(err_invalid_input, .invalid_input, 'unset metric kind')
 			}
 		}
-		s_order := sorted_series_indices(m.series)
+		s_order := sorted_series_indices(m.series, true)
 		for si := 0; si < s_order.len; si++ {
 			sr := m.series[s_order[si]]
 			match m.kind {

@@ -416,3 +416,191 @@ fn test_law_concurrent_sink_integrity() ! {
 	}
 	assert lines == 80
 }
+
+// Independent Prometheus 0.0.4 unescaper oracle for label values and HELP docstrings.
+fn oracle_prom_unescape(s string, allow_quote bool) !string {
+	mut out := []u8{cap: s.len}
+	mut i := 0
+	for i < s.len {
+		b := s[i]
+		if b == `\n` || b == `\r` {
+			unsafe { out.free() }
+			return error('unescaped line break in prometheus token')
+		}
+		if b == `\\` {
+			if i + 1 >= s.len {
+				unsafe { out.free() }
+				return error('dangling backslash')
+			}
+			nxt := s[i + 1]
+			if nxt == `\\` {
+				out << u8(`\\`)
+			} else if nxt == `n` {
+				out << u8(`\n`)
+			} else if allow_quote && nxt == `"` {
+				out << u8(`"`)
+			} else {
+				unsafe { out.free() }
+				return error('invalid prometheus escape')
+			}
+			i += 2
+			continue
+		}
+		if allow_quote && b == `"` {
+			unsafe { out.free() }
+			return error('unescaped quote in prometheus label value')
+		}
+		out << b
+		i++
+	}
+	res := alloc_owned_string(out)
+	unsafe { out.free() }
+	return res
+}
+
+fn check_prom_roundtrip_case(raw_val string, iter int) ! {
+	mut lbls := [meters.LabelEntry{
+		key:   'v'
+		value: raw_val
+	}]
+	defer {
+		unsafe { (&array(&lbls)).free() }
+	}
+	mut sers := [meters.SeriesSnapshot{
+		labels:      lbls
+		counter_val: u64(iter)
+	}]
+	defer {
+		unsafe { sers.free() }
+	}
+	mut mets := [
+		meters.MetricSnapshot{
+			name:        'esc_law'
+			description: raw_val
+			kind:        .counter
+			series:      sers
+		},
+	]
+	defer {
+		unsafe { (&array(&mets)).free() }
+	}
+	snap := meters.MeterSnapshot{
+		metrics: mets
+	}
+	txt := format_metrics_text(&snap, 2048)!
+	defer {
+		unsafe { txt.free() }
+	}
+
+	// Split exact 3 Prometheus lines (# HELP, # TYPE, sample).
+	mut nl1 := -1
+	mut nl2 := -1
+	mut nl3 := -1
+	for i := 0; i < txt.len; i++ {
+		if txt[i] == `\n` {
+			if nl1 < 0 {
+				nl1 = i
+			} else if nl2 < 0 {
+				nl2 = i
+			} else if nl3 < 0 {
+				nl3 = i
+			} else {
+				assert false, 'unexpected extra newline at iter=${iter}'
+			}
+		}
+	}
+	assert nl1 > 0 && nl2 > nl1 && nl3 == txt.len - 1
+	// HELP line starts with "# HELP esc_law " (len 15)
+	mut help_slice := []u8{cap: nl1 - 15}
+	for i := 15; i < nl1; i++ {
+		help_slice << txt[i]
+	}
+	help_enc := alloc_owned_string(help_slice)
+	unsafe { help_slice.free() }
+	defer {
+		unsafe { help_enc.free() }
+	}
+	help_dec := oracle_prom_unescape(help_enc, false)!
+	defer {
+		unsafe { help_dec.free() }
+	}
+	assert help_dec == raw_val, 'HELP roundtrip mismatch iter=${iter}'
+
+	// Sample line starts with 'esc_law{v="' (len 11) and ends with '"} <iter>'
+	mut close_q := nl3 - 1
+	for close_q > nl2 && txt[close_q] != `"` {
+		close_q--
+	}
+	val_start := nl2 + 1 + 11
+	mut lbl_slice := []u8{cap: close_q - val_start}
+	for i := val_start; i < close_q; i++ {
+		lbl_slice << txt[i]
+	}
+	lbl_enc := alloc_owned_string(lbl_slice)
+	unsafe { lbl_slice.free() }
+	defer {
+		unsafe { lbl_enc.free() }
+	}
+	lbl_dec := oracle_prom_unescape(lbl_enc, true)!
+	defer {
+		unsafe { lbl_dec.free() }
+	}
+	assert lbl_dec == raw_val, 'label roundtrip mismatch iter=${iter}'
+}
+
+// Law 6: JSONL control-byte/CRLF escaping & Prometheus 0.0.4 delimiter round-trip law
+fn test_law_jsonl_and_prometheus_delimiter_escaping_invariants() ! {
+	seed := u64(0x51a0e5ca9e000001)
+	mut rng := LawRng{
+		state: seed
+	}
+	ts := bclock.new_timestamp(1_700_000_000, 0, 0, .utc_z, 0, .manual)!
+
+	// 1. Every ASCII control byte 0x00..0x1f plus " and \ in log JSONL yields strict single-line RFC 8259 JSONL.
+	mut all_ctrl := []u8{cap: 40}
+	defer {
+		unsafe { all_ctrl.free() }
+	}
+	for c := 0; c < 0x20; c++ {
+		all_ctrl << u8(c)
+	}
+	all_ctrl << u8(`"`)
+	all_ctrl << u8(`\\`)
+	all_ctrl << u8(`\r`)
+	all_ctrl << u8(`\n`)
+	ctrl_str := alloc_owned_string(all_ctrl)
+	defer {
+		unsafe { ctrl_str.free() }
+	}
+	line := format_log_jsonl(make_law_log(ts, ctrl_str), 1024)!
+	defer {
+		unsafe { line.free() }
+	}
+	assert line.ends_with('\n')
+	for i := 0; i < line.len - 1; i++ {
+		assert line[i] >= 0x20, 'unescaped control byte at offset ${i}'
+	}
+	assert line.contains('\\u0000')
+	assert line.contains('\\b\\t\\n\\u000b\\f\\r')
+	assert line.contains('\\"\\\\\\r\\n"')
+
+	// 2. Randomized Prometheus 0.0.4 HELP and label-value round-trip oracle.
+	alphabet := 'abcXYZ019\\"\\n\n\t /={}#_'
+	mut raw_buf := []u8{cap: 48}
+	defer {
+		unsafe { raw_buf.free() }
+	}
+	for iter := 0; iter < 64; iter++ {
+		raw_buf.clear()
+		n := int(rng.next_u32(32)) + 1
+		for _ in 0 .. n {
+			raw_buf << alphabet[int(rng.next_u32(u32(alphabet.len)))]
+		}
+		raw_val := alloc_owned_string(raw_buf)
+		check_prom_roundtrip_case(raw_val, iter) or {
+			unsafe { raw_val.free() }
+			return err
+		}
+		unsafe { raw_val.free() }
+	}
+}

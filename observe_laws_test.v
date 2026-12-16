@@ -279,8 +279,9 @@ fn test_law_utf8_truncation_validity_oracle() {
 	}
 }
 
-fn law_id_worker(r IdGeneratorRef, count int, out_ptr &u64, offset int) {
-	for i := 0; i < count; i++ {
+fn law_id_worker(r IdGeneratorRef, count int) []u64 {
+	mut out := []u64{cap: count}
+	for _ in 0 .. count {
 		sid := r.next_span_id() or {
 			errors.destroy_error(err)
 			panic('worker failed')
@@ -290,23 +291,25 @@ fn law_id_worker(r IdGeneratorRef, count int, out_ptr &u64, offset int) {
 		for b in raw {
 			v = (v << 8) | u64(b)
 		}
-		unsafe {
-			mut dst := &u64(out_ptr)
-			dst[offset + i] = v
-		}
+		out << v
 	}
+	return out
 }
 
-fn run_law_id_workers(r IdGeneratorRef, n_threads int, per_thread int, out_ptr &u64) {
-	mut ths := []thread{cap: n_threads}
+fn run_law_id_workers(r IdGeneratorRef, n_threads int, per_thread int, mut ids []u64) {
+	mut ths := []thread []u64{cap: n_threads}
 	defer {
 		unsafe { ths.free() }
 	}
-	for t := 0; t < n_threads; t++ {
-		ths << spawn law_id_worker(r, per_thread, out_ptr, t * per_thread)
+	for _ in 0 .. n_threads {
+		ths << spawn law_id_worker(r, per_thread)
 	}
 	for t := 0; t < n_threads; t++ {
-		ths[t].wait()
+		mut part := ths[t].wait()
+		for i := 0; i < part.len; i++ {
+			ids[t * per_thread + i] = part[i]
+		}
+		unsafe { part.free() }
 	}
 }
 
@@ -351,7 +354,7 @@ fn test_law_id_generator_determinism_and_uniqueness() {
 		unsafe { ids.free() }
 	}
 	r := g1.ref()!
-	run_law_id_workers(r, n_threads, per_thread, unsafe { &ids[0] })
+	run_law_id_workers(r, n_threads, per_thread, mut ids)
 	for i := 0; i < ids.len; i++ {
 		assert ids[i] != 0
 		for j := i + 1; j < ids.len; j++ {
@@ -732,5 +735,181 @@ fn test_law_aho_corasick_differential_oracle() {
 		assert small_red.is_sensitive_key(txt) == want_sk, 'seed=${seed} fuzz linear key iter=${iter}'
 		assert small_red.is_sensitive_text(txt) == want_st, 'seed=${seed} fuzz linear text iter=${iter}'
 		unsafe { txt.free() }
+	}
+}
+
+// Independent W3C Trace Context Level 1 v00 grammar oracle:
+// returns 0 (valid), err_invalid_traceparent (40005), or err_unsupported_version (40006).
+fn oracle_traceparent_classify(s string) int {
+	if s.len != 55 {
+		return err_invalid_traceparent
+	}
+	if s[2] != `-` || s[35] != `-` || s[52] != `-` {
+		return err_invalid_traceparent
+	}
+	if !oracle_is_lower_hex_str(s, 0, 2) || !oracle_is_lower_hex_str(s, 3, 32)
+		|| !oracle_is_lower_hex_str(s, 36, 16) || !oracle_is_lower_hex_str(s, 53, 2) {
+		return err_invalid_traceparent
+	}
+	if s[0] == `f` && s[1] == `f` {
+		return err_invalid_traceparent
+	}
+	if s[0] != `0` || s[1] != `0` {
+		return err_unsupported_version
+	}
+	mut tid_nonzero := false
+	for i := 3; i < 35; i++ {
+		if s[i] != `0` {
+			tid_nonzero = true
+			break
+		}
+	}
+	if !tid_nonzero {
+		return err_invalid_traceparent
+	}
+	mut sid_nonzero := false
+	for i := 36; i < 52; i++ {
+		if s[i] != `0` {
+			sid_nonzero = true
+			break
+		}
+	}
+	if !sid_nonzero {
+		return err_invalid_traceparent
+	}
+	return 0
+}
+
+fn check_traceparent_against_oracle(candidate string, tag int) {
+	want := oracle_traceparent_classify(candidate)
+	if tc := parse_traceparent(candidate) {
+		assert want == 0, 'unexpected accept at tag=${tag} want=${want}'
+		assert tc.is_valid()
+		assert tc.remote()
+		re := format_traceparent(tc) or {
+			errors.destroy_error(err)
+			panic('format_traceparent failed on valid parsed context')
+		}
+		assert re == candidate, 'roundtrip mismatch at tag=${tag}'
+		unsafe { re.free() }
+	} else {
+		got := errors.code_of(err)
+		cat := errors.category_of(err)
+		errors.destroy_error(err)
+		assert want != 0, 'unexpected reject at tag=${tag} got=${got}'
+		assert got == want, 'code mismatch at tag=${tag} got=${got} want=${want}'
+		if want == err_unsupported_version {
+			assert cat == .unsupported
+		} else {
+			assert cat == .invalid_input
+		}
+	}
+}
+
+fn test_law_w3c_traceparent_randomized_malformed_oracle() {
+	seed := u64(0x7a3ce001feedbabe)
+	mut rng := LawRng{
+		s: seed
+	}
+	base := '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01'
+	hex_lower := '0123456789abcdef'
+
+	// 1. Exhaustive version byte sweep 0x00..0xff on canonical body.
+	mut ver_buf := []u8{len: 55}
+	defer {
+		unsafe { ver_buf.free() }
+	}
+	for i := 0; i < 55; i++ {
+		ver_buf[i] = base[i]
+	}
+	for v := 0; v < 256; v++ {
+		ver_buf[0] = hex_lower[(v >> 4) & 0x0f]
+		ver_buf[1] = hex_lower[v & 0x0f]
+		cand := ver_buf.bytestr()
+		check_traceparent_against_oracle(cand, v)
+		unsafe { cand.free() }
+	}
+
+	// 2. Single-byte adversarial mutations at every position 0..54 (uppercase, control, NUL, DEL, high UTF-8, random).
+	mut mut_bytes := [u8(0x00), `\r`, `\n`, ` `, `A`, `F`, `g`, `_`, `/`, `:`, 0x7f, 0x80, 0xff]
+	defer {
+		unsafe { mut_bytes.free() }
+	}
+	for pos := 0; pos < 55; pos++ {
+		for k := 0; k < mut_bytes.len; k++ {
+			for i := 0; i < 55; i++ {
+				ver_buf[i] = base[i]
+			}
+			ver_buf[pos] = mut_bytes[k]
+			cand := ver_buf.bytestr()
+			check_traceparent_against_oracle(cand, 1000 + pos * 32 + k)
+			unsafe { cand.free() }
+		}
+		for r := 0; r < 4; r++ {
+			for i := 0; i < 55; i++ {
+				ver_buf[i] = base[i]
+			}
+			ver_buf[pos] = u8(rng.next() & 0xff)
+			cand := ver_buf.bytestr()
+			check_traceparent_against_oracle(cand, 5000 + pos * 8 + r)
+			unsafe { cand.free() }
+		}
+	}
+
+	// 3. Truncations (0..54) and trailing extensions (56..72, including v00/v01 -extra).
+	for tlen := 0; tlen < 55; tlen++ {
+		cand := copy_sub_owned(base, 0, tlen)
+		check_traceparent_against_oracle(cand, 8000 + tlen)
+		unsafe { cand.free() }
+	}
+	mut ext_buf := []u8{cap: 72}
+	defer {
+		unsafe { ext_buf.free() }
+	}
+	for extra := 1; extra <= 17; extra++ {
+		ext_buf.clear()
+		for i := 0; i < 55; i++ {
+			ext_buf << base[i]
+		}
+		if (extra & 1) == 1 {
+			ext_buf[1] = `1` // v01 with trailing bytes must fail length check (40005)
+		}
+		for j := 0; j < extra; j++ {
+			ext_buf << if j == 0 { u8(`-`) } else { hex_lower[int(rng.next() & 0x0f)] }
+		}
+		cand := ext_buf.bytestr()
+		check_traceparent_against_oracle(cand, 9000 + extra)
+		unsafe { cand.free() }
+	}
+
+	// 4. All-zero trace_id / span_id combinations across versions 00, 01, ff.
+	mut zero_cases := [
+		'00-00000000000000000000000000000000-00f067aa0ba902b7-01',
+		'00-4bf92f3577b34da6a3ce929d0e0e4736-0000000000000000-01',
+		'00-00000000000000000000000000000000-0000000000000000-00',
+		'01-00000000000000000000000000000000-00f067aa0ba902b7-01',
+		'ff-00000000000000000000000000000000-0000000000000000-ff',
+	]
+	defer {
+		unsafe { (&array(&zero_cases)).free() }
+	}
+	for i := 0; i < zero_cases.len; i++ {
+		check_traceparent_against_oracle(zero_cases[i], 9500 + i)
+	}
+
+	// 5. 256 arbitrary randomized byte strings (lengths 0..80).
+	mut rand_buf := []u8{cap: 80}
+	defer {
+		unsafe { rand_buf.free() }
+	}
+	for iter := 0; iter < 256; iter++ {
+		rand_buf.clear()
+		n := int(rng.next() % 81)
+		for _ in 0 .. n {
+			rand_buf << u8(rng.next() & 0xff)
+		}
+		cand := rand_buf.bytestr()
+		check_traceparent_against_oracle(cand, 10000 + iter)
+		unsafe { cand.free() }
 	}
 }

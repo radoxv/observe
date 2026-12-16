@@ -18,10 +18,14 @@ oracles).
   `format_traceparent(parsed) == formatted`. Incoming unknown flag bits
   (`0xfe`, `0xff`) preserve raw bits on parse while `is_sampled()` checks bit 0
   only (`0xfe` unsampled, `0xff` sampled).
-- **Malformed `traceparent` fail-closed law:** Adversarial mutations (uppercase
-  hex, wrong length, bad separators, all-zero trace/span IDs, version `ff`,
-  unsupported versions `01`..`fe`, leading/trailing whitespace, non-hex ASCII)
-  are unconditionally rejected without partial success.
+- **Malformed `traceparent` fail-closed & randomized property oracle law:**
+  Against an independent W3C Trace Context Level 1 v00 grammar oracle over
+  exhaustive version sweeps (`0x00`..`0xff`), single-byte mutations at every
+  position `0..54` (uppercase hex, delimiters, NUL/CR/LF/DEL/non-ASCII, random
+  bytes), truncations (`0..54`), trailing extensions (`56..72`), all-zero
+  trace/span IDs, and 256 arbitrary randomized byte strings, `parse_traceparent`
+  matches the oracle 100% on acceptance, exact error code (`40005` vs `40006`),
+  error category, and canonical round-trip formatting.
 - **Redaction non-leakage law (keys across all types + value/text patterns):**
   For pinned-seed random secret payloads attached under sensitive keys across
   **every** `AttrKind` (`str_val`, `int_val`, `uint_val`, `float_val`,
@@ -191,6 +195,12 @@ oracles).
   `format_metrics_jsonl` and `format_metrics_text` produce **byte-for-byte
   identical** output, verified by independent JSON and Prometheus 0.0.4 line
   parsers checking parsed sample names, labels, and numeric values!
+- **JSONL control-byte & Prometheus 0.0.4 delimiter escaping law:** Every ASCII
+  control byte `0x00..0x1f` plus `"`, `\`, and `\r\n` formats to strict
+  single-line RFC 8259 JSONL with zero unescaped control bytes; pinned-seed
+  randomized strings containing `\`, `"`, `\n`, and `\t` round-trip bit-for-bit
+  through `format_metrics_text` and an independent Prometheus 0.0.4 unescaper
+  oracle on both `# HELP` docstrings and label values.
 - **Concurrent sink integrity law (under TSan):** Multiple producer threads
   writing concurrently into `RingSink`, `MemorySink`, `WriterSink`, and
   `LogFanoutSink` produce exact total record conservation and well-formed,
