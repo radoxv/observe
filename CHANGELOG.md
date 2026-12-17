@@ -2,6 +2,10 @@
 
 All notable changes to `radoxv/observe` are documented in this file.
 
+## [Unreleased]
+
+- Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
+
 ## 0.3.1
 - `observe`: tighten `new_redactor` config validation (fail-closed, potentially rejecting misconfigured 0.3.0 replacements) to reject `policy.replacement` values that match a configured sensitive value substring or sensitive key pattern (`err_invalid_config`), enforcing redaction idempotence (`!red.is_sensitive_text(out)`), and add a pinned-seed randomized W3C `traceparent` malformed-header property oracle (`observe_laws_test.v`).
 - `observe.meters`: track active histogram magnitude-lease shard count (`hist_sum_leased_shards`) with conservative upper-bound binary64 accounting (`math.nextafter` upward rounding) that resets residual rounding drift cleanly to `0.0` whenever active leased shards return to `0`, guard hash-table and shard capacity doubling against signed `int` overflow, and add 66-grant/65-return non-consolidating lease tests, strict error-atomicity overflow checks, and `max_buckets == 1` sharded-vs-direct Space-Saving parity tests (`meters/meters_test.v`).
