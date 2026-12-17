@@ -38,7 +38,7 @@ without circular imports or global singletons:
 ## Public API
 
 ### Constants & Enums
-- `pub const version = '0.3.0'`
+- `pub const version = '0.3.1'`
 - `pub const trace_id_bytes = 16`
 - `pub const span_id_bytes = 8`
 - `pub const traceparent_v00_len = 55`

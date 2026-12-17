@@ -39,7 +39,7 @@ fn run_id_workers_test(gen_ref IdGeneratorRef, n_threads int, per_thread int, mu
 }
 
 fn test_version_and_constants() {
-	assert version == '0.3.0'
+	assert version == '0.3.1'
 	assert trace_id_bytes == 16
 	assert span_id_bytes == 8
 	assert traceparent_v00_len == 55
