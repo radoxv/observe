@@ -4,6 +4,7 @@ All notable changes to `radoxv/observe` are documented in this file.
 
 ## [Unreleased]
 
+- **Tooling:** upgrade DRIFT CLI to `0.19.0`, include all 96 `gc-none-v053` rules from `vlint 0.5.4`, and pin `radoxv/.github` workflows to `v1.0.11`.
 
 - **Tooling (`vlint.toml`):** enable `vlint 0.3.6` rules `mem-spawn-stack-addr-leak = "error"` (`vlang/v#35004`) and `mem-uninit-voidptr-hazard = "warn"` (76/76 rules).
 - Bump `tools/drift/cli-version` to `0.16.2` and enable `vlint 0.3.5` (74 rules: `build-prod-lto-perf`, `mem-unsafe-mut-alias-hazard`).
